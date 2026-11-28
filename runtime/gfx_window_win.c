@@ -290,6 +290,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             toggle_fullscreen(h);
             input_cursor_suspend(0);
         }
+        ShowWindow(h, SW_HIDE);
         gfx_window_closed();
         return 0;
     case WM_ERASEBKGND:

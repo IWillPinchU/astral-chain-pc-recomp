@@ -47,6 +47,7 @@ void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
 // ---- window state shared with the back end
 static VkSurfaceKHR g_surface;
 static volatile int32_t g_dirty;               // the window was resized; swapchain stale
+static volatile int32_t g_closing;             // gfx_window_closed started: stop presenting/recreating swapchain
 static volatile int32_t g_restart;             // gfx_window_request_restart: closing the window starts the game again
 static volatile int32_t g_focused = 1;
 static volatile int32_t g_focus_msgs;
@@ -88,10 +89,14 @@ void gfx_window_f12(void) {
 // done. After gfx_window_request_restart the executable then starts again with the same command line and environment
 // (plat_restart), and the new process waits until this one is gone (main.c) before it moves the log and opens the
 // RomFS and the saves.
+static void release_swapchain_on_close(void);
+
 void gfx_window_closed(void) {
+    plat_xchg32(&g_closing, 1);
     int restart = plat_cas32(&g_restart, 0, 0) != 0;
     rt_log("gfx: window closed%s; %s", kern_paused() ? " while the game was paused" : "",
            restart ? "restarting" : "exiting");
+    release_swapchain_on_close();
     fs_save_flush();
     vk_pipeline_save();
     prof_write();   // plat_exit runs no atexit handlers
@@ -642,6 +647,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
+    if (plat_cas32(&g_closing, 0, 0)) goto out;
     flip_locked();
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
@@ -841,7 +847,7 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 
 void vk_present_flip(void) {
     plat_rmutex_lock(&g_pl);
-    flip_locked();
+    if (!plat_cas32(&g_closing, 0, 0)) flip_locked();
     plat_rmutex_unlock(&g_pl);
 }
 
@@ -867,6 +873,33 @@ void gfx_window_resize(int cw, int chh) {
     plat_rmutex_unlock(&g_pl);
 }
 
+static void destroy_swapchain_locked(VkCtx *c) {
+    for (uint32_t i = 0; i < g_sc_n; i++) {
+        vkDestroySemaphore(c->device, g_render_done[i], NULL);
+        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+        g_sc_view[i] = VK_NULL_HANDLE;
+    }
+    vk_lowlat_swapchain(VK_NULL_HANDLE);
+    if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+    if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+    g_sc = VK_NULL_HANDLE;
+    g_surface = VK_NULL_HANDLE;
+    g_sc_n = 0;
+}
+
+static void release_swapchain_on_close(void) {
+    VkCtx *c = vk_ctx();
+    plat_rmutex_lock(&g_pl);
+    if (c && g_started && g_sc) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+        g_flip_on = 0;
+        destroy_swapchain_locked(c);
+    }
+    plat_rmutex_unlock(&g_pl);
+}
+
 // Called by vk_shutdown before the device goes away; the window and its thread stay.
 void gfx_window_release_vk(void) {
     VkCtx *c = vk_ctx();
@@ -888,16 +921,9 @@ void gfx_window_release_vk(void) {
             vkDestroySemaphore(c->device, g_acquire[i], NULL);
             vkDestroyFence(c->device, g_fence[i], NULL);
         }
-        for (uint32_t i = 0; i < g_sc_n; i++) {
-            vkDestroySemaphore(c->device, g_render_done[i], NULL);
-            if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
-            g_sc_view[i] = VK_NULL_HANDLE;
-        }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
-        vk_lowlat_swapchain(VK_NULL_HANDLE);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
-        g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
+        destroy_swapchain_locked(c);
+        g_pool = VK_NULL_HANDLE;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);
