@@ -63,6 +63,7 @@ void gfx_window_focus_changed(int in) {
     plat_xchg32(&g_focused, in);
     oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
     plat_inc32(&g_focus_msgs);
+    if (in && (gfx_cfg_fullscreen() || vk_dlssg_scene_wanted())) plat_xchg32(&g_dirty, 1);
     struct tm t;
     plat_local_time(&t);
     rt_log("gfx: window %s the focus at %04d-%02d-%02d %02d:%02d:%02d local time", in ? "gained" : "lost",
