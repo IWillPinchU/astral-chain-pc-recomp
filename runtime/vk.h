@@ -176,6 +176,7 @@ void vk_contact_release(void);   // before the device goes away
 void vk_ao_frame(void);     // at each present: the setting read again when it changed, the frame's state reset
 void vk_ao_release(void);   // before the device goes away
 void vk_present_flip(void);
+uint32_t vk_present_swapchain_images(void);   // current swapchain image count (0 without a swapchain)
 // The present lock, for calls that need the swapchain synchronised with the acquire and the present (vk_lowlat.c's
 // Reflex sleep): returns the swapchain, VK_NULL_HANDLE when there is none; vk_present_unlock in either case.
 VkSwapchainKHR vk_present_lock(void);
@@ -549,6 +550,7 @@ void vk_sync_start(void);                  // vk_init (fatal without a device) a
 uint64_t vk_sync_submit(const uint64_t *handles, int n);   // records with vk_exec_record, submits; returns the value
 uint64_t vk_sync_reserve(void);            // asynchronous replay: the value the next queued submission signals
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns);   // 1 when done; 0 on timeout or a value never submitted
+int vk_sync_wait_gpu(uint64_t value, uint64_t timeout_ns);     // direct GPU timeline wait (no completion thread / perf stat)
 uint64_t vk_sync_fence_done(void);         // highest done value
 uint64_t vk_sync_issued(void);             // newest submitted value (the one being recorded is this + 1)
 void vk_sync_finish(void);                 // every submitted value done

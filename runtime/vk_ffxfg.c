@@ -181,15 +181,26 @@ static struct {
     uint32_t of_frame;           // AMD's resourceFrameIndex
     uint32_t of_index;           // the optical flow constants' frameIndex
     uint64_t dispatches, prev_id;
-    // GPU time (TS_SLOTS evaluations of three timestamps: start, after the optical flow, end), read TS_SLOTS - 1
-    // evaluations later when the blit's fence has long passed, averaged and logged every TS_LOG evaluations
+    int need_prev_copy;          // Blits 2..count were expected to copy hudless -> I_PREV_SRC
+    struct {
+        FiConsts k;
+        uint32_t count;
+        VkImage back, hudless;
+        VkImageView back_view, hudless_view;
+        int reset;
+        uint32_t ts_slot;
+    } cur;
+    // GPU time (TS_SLOTS evaluations: Blit 1 writes start, after OF, end (3 queries); Blits 2..count write 2 queries
+    // each), read TS_SLOTS - 1 evaluations later when the blits have finished, averaged and logged every TS_LOG frames
     VkQueryPool ts;
     double ts_period_ms;
     uint32_t ts_next;
+    uint8_t ts_mask[16];
     double ts_of, ts_all;
     uint32_t ts_n;
 } X = {.supported = -1};
 #define TS_SLOTS 16u
+#define TS_STRIDE (3u + 2u * (FFXFG_MAX_GEN - 1u))
 #define TS_LOG 600u
 
 static VkImageView make_view(VkImage img, VkFormat f, uint32_t level, uint32_t levels) {
@@ -212,6 +223,7 @@ static void destroy_images(void) {
 void vk_ffxfg_release(void) {
     if (X.w) {
         destroy_images();
+        X.need_prev_copy = 0, X.cur.count = 0;
         rt_log("ffxfg: work images released");
     }
 }
@@ -479,7 +491,7 @@ static int init(void) {
     if (vmaCreateBuffer(c->vma, &ci, &di, &X.counters, &X.counters_mem, NULL) != VK_SUCCESS) return 0;
     if (c->props.limits.timestampComputeAndGraphics && c->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
-                                    .queryCount = TS_SLOTS * 3};
+                                    .queryCount = TS_SLOTS * TS_STRIDE};
         if (vkCreateQueryPool(c->device, &qi, NULL, &X.ts) != VK_SUCCESS) X.ts = VK_NULL_HANDLE;
         X.ts_period_ms = c->props.limits.timestampPeriod / 1e6;
     }
@@ -557,27 +569,41 @@ static void spd_setup(uint32_t w, uint32_t h, int mips, uint32_t groups[2], uint
 #define N(a) ((int)(sizeof a / sizeof a[0]))
 
 // The GPU time of the evaluation TS_SLOTS - 1 before this one, into the averages; logged every TS_LOG evaluations
-static void timing(VkCommandBuffer cb, int stamp) {
-    if (!X.ts) return;
+static void timing_begin(VkCommandBuffer cb, uint32_t *slot_out) {
     uint32_t slot = X.ts_next % TS_SLOTS;
-    if (stamp == 0) {
-        uint64_t old[3];
-        uint32_t prev = (X.ts_next + 1) % TS_SLOTS;   // the oldest slot, about to be reused
-        if (X.ts_next >= TS_SLOTS - 1 &&
-            vkGetQueryPoolResults(vk_ctx()->device, X.ts, prev * 3, 3, sizeof old, old, sizeof old[0],
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && old[2] >= old[0]) {
-            X.ts_of += (double)(old[1] - old[0]) * X.ts_period_ms, X.ts_all += (double)(old[2] - old[0]) * X.ts_period_ms;
-            if (++X.ts_n == TS_LOG) {
-                rt_log("ffxfg: GPU time per game frame, mean of %u: %.2f ms (prepare and optical flow %.2f ms, "
-                       "interpolation %.2f ms) at %ux%u, scene %ux%u", X.ts_n, X.ts_all / X.ts_n, X.ts_of / X.ts_n,
-                       (X.ts_all - X.ts_of) / X.ts_n, X.w, X.h, X.rw, X.rh);
-                X.ts_of = X.ts_all = 0, X.ts_n = 0;
-            }
+    *slot_out = slot;
+    if (!X.ts) return;
+    uint32_t prev = (X.ts_next + 1) % TS_SLOTS;   // the oldest slot, about to be reused
+    uint64_t old[3];
+    if (X.ts_next >= TS_SLOTS - 1 &&
+        vkGetQueryPoolResults(vk_ctx()->device, X.ts, prev * TS_STRIDE, 3, sizeof old, old, sizeof old[0],
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && old[2] >= old[0]) {
+        double of_ms = (double)(old[1] - old[0]) * X.ts_period_ms;
+        double total_ms = (double)(old[2] - old[0]) * X.ts_period_ms;
+        uint8_t mask = X.ts_mask[prev];
+        for (uint32_t j = 0; j < FFXFG_MAX_GEN - 1u; j++) {
+            uint64_t sub[2];
+            if ((mask & (1u << j)) &&
+                vkGetQueryPoolResults(vk_ctx()->device, X.ts, prev * TS_STRIDE + 3u + 2u * j, 2, sizeof sub, sub,
+                                      sizeof sub[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && sub[1] >= sub[0])
+                total_ms += (double)(sub[1] - sub[0]) * X.ts_period_ms;
         }
-        vkCmdResetQueryPool(cb, X.ts, slot * 3, 3);
+        X.ts_of += of_ms, X.ts_all += total_ms;
+        if (++X.ts_n == TS_LOG) {
+            rt_log("ffxfg: GPU time per game frame, mean of %u: %.2f ms (prepare and optical flow %.2f ms, "
+                   "interpolation %.2f ms) at %ux%u, scene %ux%u", X.ts_n, X.ts_all / X.ts_n, X.ts_of / X.ts_n,
+                   (X.ts_all - X.ts_of) / X.ts_n, X.w, X.h, X.rw, X.rh);
+            X.ts_of = X.ts_all = 0, X.ts_n = 0;
+        }
     }
-    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, X.ts, slot * 3 + (uint32_t)stamp);
-    if (stamp == 2) X.ts_next++;
+    vkCmdResetQueryPool(cb, X.ts, slot * TS_STRIDE, TS_STRIDE);
+    X.ts_mask[slot] = 0;
+    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, X.ts, slot * TS_STRIDE);
+}
+
+static void timing_mark(VkCommandBuffer cb, uint32_t slot, uint32_t offset) {
+    if (!X.ts) return;
+    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, X.ts, slot * TS_STRIDE + offset);
 }
 
 // ffxOpticalflowContextDispatch on the HUD-less picture
@@ -644,6 +670,89 @@ static int optical_flow(VkCommandBuffer cb, const FfxFgEval *e, int reset) {
     return 1;
 }
 
+static int run_subframe(VkCommandBuffer cb, const FiConsts *k_base, uint32_t s, uint32_t count,
+                        VkImageView back_view, VkImageView hudless_view, VkImageView out_view) {
+    uint32_t w = X.w, h = X.h, rw = X.rw, rh = X.rh;
+    uint32_t rgx = (rw + 7) / 8, rgy = (rh + 7) / 8, dgx = (w + 7) / 8, dgy = (h + 7) / 8;
+    VkImageView dmv = X.view[I_DMV_CHECKED], ddepth = X.view[I_DDEPTH], prev = X.view[I_PREV_SRC], dist = X.view[I_DEF_DIST];
+    if (s > 1u) {
+        clear_u(cb, I_GMV_X, 0), clear_u(cb, I_GMV_Y, 0);
+        clear_u(cb, I_OFMV_X, 0), clear_u(cb, I_OFMV_Y, 0);
+        clear_f(cb, I_DISOCC, 0.0f);
+        vkCmdFillBuffer(cb, X.counters, 0, 4, 0);   // COUNTER_SPD only; offset 4 is reset frame index
+    }
+    clear_u(cb, I_RECON_INTERP, 0x3f800000u);
+    barrier(cb);
+    FiConsts ks = *k_base;
+    ks.interp = (float)s / (float)(count + 1u);
+    VkDescriptorBufferInfo cbk_sub = upload(&ks, sizeof ks);
+    {
+        const Bind b[] = {IMG(0, dmv), IMG(1, ddepth), IMG(2, hudless_view), IMG(3, dist),
+                          IMG(4, X.view[I_RECON_INTERP]), BUF(5, cbk_sub)};
+        if (!run(cb, FG_FI_RECONSTRUCT_PREV_DEPTH, b, N(b), rgx, rgy, 1)) return 0;
+    }
+    {
+        const Bind b[] = {IMG(0, dmv), IMG(1, X.view[I_DDEPTH_FIELD]), IMG(2, prev), IMG(3, hudless_view),
+                          IMG(4, dist), IMG(5, X.view[I_GMV_X]), IMG(6, X.view[I_GMV_Y]), BUF(7, cbk_sub)};
+        if (!run(cb, FG_FI_GAME_MV_FIELD, b, N(b), rgx, rgy, 1)) return 0;
+    }
+    {
+        uint32_t g[2], ng, nm;
+        spd_setup(rw, rh, -1, g, &ng, &nm);
+        PyrConsts pk = {.mips = nm, .groups = ng};
+        Bind b[PYR_VIEWS + 5];
+        int nb = 0;
+        b[nb++] = (Bind)IMG(0, X.view[I_GMV_X]), b[nb++] = (Bind)IMG(1, X.view[I_GMV_Y]);
+        b[nb++] = (Bind)BUF(2, counters());
+        for (int m = 0; m < PYR_VIEWS; m++) b[nb++] = (Bind)IMG((uint16_t)(3 + m), X.pyr[m]);
+        b[nb++] = (Bind)BUF(16, cbk_sub), b[nb++] = (Bind)BUF(17, upload(&pk, sizeof pk));
+        if (!run(cb, FG_FI_GAME_PYRAMID, b, nb, g[0], g[1], 1)) return 0;
+    }
+    {
+        const Bind b[] = {IMG(0, X.view[I_OF_VECTOR]), IMG(2, ddepth), IMG(3, prev), IMG(4, hudless_view),
+                          IMG(6, X.view[I_OFMV_X]), IMG(7, X.view[I_OFMV_Y]), BUF(8, cbk_sub)};
+        if (!run(cb, FG_FI_OF_VECTOR_FIELD, b, N(b), (w / OF_BLOCK + 7) / 8, (h / OF_BLOCK + 7) / 8, 1))
+            return 0;
+    }
+    {
+        const Bind b[] = {IMG(0, X.view[I_GMV_X]), IMG(1, X.view[I_GMV_Y]), IMG(2, X.view[I_RECON_PREV]),
+                          IMG(3, ddepth), IMG(4, X.view[I_RECON_INTERP]), IMG(5, X.view[I_PYRAMID]),
+                          IMG(6, dist), IMG(7, X.view[I_DISOCC]), BUF(8, cbk_sub)};
+        if (!run(cb, FG_FI_DISOCCLUSION, b, N(b), rgx, rgy, 1)) return 0;
+    }
+    {
+        const Bind b[] = {IMG(0, X.view[I_GMV_X]), IMG(1, X.view[I_GMV_Y]), IMG(2, X.view[I_OFMV_X]),
+                          IMG(3, X.view[I_OFMV_Y]), IMG(4, prev), IMG(5, hudless_view),
+                          IMG(6, X.view[I_DISOCC]), IMG(7, X.view[I_PYRAMID]), BUF(8, counters()),
+                          IMG(9, out_view), BUF(10, cbk_sub)};
+        if (!run(cb, FG_FI_INTERPOLATION, b, N(b), dgx, dgy, 1)) return 0;
+    }
+    {
+        uint32_t g[2], ng, nm;
+        spd_setup(w, h, -1, g, &ng, &nm);
+        PyrConsts pk = {.mips = nm, .groups = ng};
+        Bind b[PYR_VIEWS + 4];
+        int nb = 0;
+        b[nb++] = (Bind)IMG(0, out_view), b[nb++] = (Bind)BUF(1, counters());
+        for (int m = 0; m < PYR_VIEWS; m++) b[nb++] = (Bind)IMG((uint16_t)(2 + m), X.pyr[m]);
+        b[nb++] = (Bind)BUF(15, cbk_sub), b[nb++] = (Bind)BUF(16, upload(&pk, sizeof pk));
+        if (!run(cb, FG_FI_INPAINTING_PYRAMID, b, nb, g[0], g[1], 1)) return 0;
+    }
+    {
+        const Bind b[] = {IMG(0, X.view[I_OF_SCD]), IMG(1, X.view[I_PYRAMID]), IMG(2, back_view),
+                          IMG(3, hudless_view), IMG(7, out_view), BUF(8, cbk_sub)};
+        if (!run(cb, FG_FI_INPAINTING, b, N(b), dgx, dgy, 1)) return 0;
+    }
+    return 1;
+}
+
+static void copy_prev_src(VkCommandBuffer cb, VkImage hudless, uint32_t w, uint32_t h) {
+    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
+    vkCmdCopyImage(cb, hudless, VK_IMAGE_LAYOUT_GENERAL, X.img[I_PREV_SRC], VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    barrier(cb);
+}
+
 int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e) {
     if (X.failed) return 0;
     if (!X.tried && !init()) {
@@ -657,9 +766,10 @@ int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e) {
         X.failed = 1;
         return 0;
     }
-    // a new history: asked for, new images, the first dispatch, or a frame number out of sequence (AMD's disjoint IDs)
-    int reset = e->reset || X.fresh || !X.dispatches || e->frame_id < X.prev_id || e->frame_id - X.prev_id > 1;
-    X.fresh = 0, X.prev_id = e->frame_id, X.dispatches++;
+    // a new history: asked for, new images, the first dispatch, skipped subframes, or a frame number out of sequence
+    int reset = e->reset || X.fresh || !X.dispatches || X.need_prev_copy ||
+                e->frame_id < X.prev_id || e->frame_id - X.prev_id > 1;
+    X.fresh = 0, X.need_prev_copy = 0, X.prev_id = e->frame_id, X.dispatches++;
     uint32_t w = X.w, h = X.h, rw = X.rw, rh = X.rh;
 
     // the constants (ffxFrameInterpolationPrepare, ffxFrameInterpolationDispatch, setupDeviceDepthToViewSpaceDepthParams
@@ -687,13 +797,14 @@ int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e) {
     k.hudless = 1;   // the HUD-less picture is given: the interpolation source, the HUD put back from the picture
     k.interp = 0.5f;
     VkDescriptorBufferInfo cbk = upload(&k, sizeof k);
-    uint32_t rgx = (rw + 7) / 8, rgy = (rh + 7) / 8, dgx = (w + 7) / 8, dgy = (h + 7) / 8;
-    VkImageView dmv = X.view[I_DMV], ddepth = X.view[I_DDEPTH], prev = X.view[I_PREV_SRC], dist = X.view[I_DEF_DIST];
+    uint32_t rgx = (rw + 7) / 8, rgy = (rh + 7) / 8;
+    VkImageView dmv = X.view[I_DMV], ddepth = X.view[I_DDEPTH], prev = X.view[I_PREV_SRC];
 
     uint32_t count = e->count ? e->count : 1u;
     if (count > FFXFG_MAX_GEN) count = FFXFG_MAX_GEN;
 
-    timing(cb, 0);
+    uint32_t ts_slot = 0;
+    timing_begin(cb, &ts_slot);
     // prepare: the dilated depth and motion vectors, the previous frame's nearest depth (shared across all subframes)
     clear_u(cb, I_RECON_PREV, 0x3f800000u);   // 1.0 (far) as the bits the atomics compare
     barrier(cb);
@@ -703,7 +814,7 @@ int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e) {
         if (!run(cb, FG_FI_RECONSTRUCT_AND_DILATE, b, N(b), rgx, rgy, 1)) goto fail;
     }
     if (!optical_flow(cb, e, reset)) goto fail;
-    timing(cb, 1);
+    timing_mark(cb, ts_slot, 1u);
     // setup runs once per game frame so COUNTER_FRAME_INDEX_SINCE_LAST_RESET advances once per game frame
     {
         const Bind b[] = {IMG(0, X.view[I_OF_SCD]), IMG(1, X.view[I_GMV_X]), IMG(2, X.view[I_GMV_Y]),
@@ -713,98 +824,58 @@ int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e) {
     }
     if (!reset) {
         // ours: the game's vectors checked against the two pictures (ffxfg_check.comp), shared across all subframes
-        {
-            CheckConsts ck = {.k = {CHECK_EPS, CHECK_OFF, 1.0f / CHECK_BACK, CHECK_FROM},
-                              .d = {k.device_to_view[0], 0.0f, (float)OF_BLOCK}};
-            const Bind b[] = {IMG(0, dmv), IMG(1, ddepth), IMG(2, e->hudless_view), IMG(3, prev),
-                              IMG(4, X.view[I_DMV_CHECKED]), IMG(5, X.view[I_DDEPTH_FIELD]),
-                              BUF(6, upload(&ck, sizeof ck)), IMG(8, X.view[I_OF_VECTOR])};
-            if (!run(cb, FG_CHECK, b, N(b), rgx, rgy, 1)) goto fail;
-            dmv = X.view[I_DMV_CHECKED];
-        }
-        for (uint32_t s = 1; s <= count; s++) {
-            if (s > 1) {
-                clear_u(cb, I_GMV_X, 0), clear_u(cb, I_GMV_Y, 0);
-                clear_u(cb, I_OFMV_X, 0), clear_u(cb, I_OFMV_Y, 0);
-                clear_f(cb, I_DISOCC, 0.0f);
-                vkCmdFillBuffer(cb, X.counters, 0, 4, 0);   // COUNTER_SPD only; offset 4 is reset frame index
-            }
-            clear_u(cb, I_RECON_INTERP, 0x3f800000u);
-            barrier(cb);
-            k.interp = (float)s / (float)(count + 1u);
-            VkDescriptorBufferInfo cbk_sub = upload(&k, sizeof k);
-            {
-                const Bind b[] = {IMG(0, dmv), IMG(1, ddepth), IMG(2, e->hudless_view), IMG(3, dist),
-                                  IMG(4, X.view[I_RECON_INTERP]), BUF(5, cbk_sub)};
-                if (!run(cb, FG_FI_RECONSTRUCT_PREV_DEPTH, b, N(b), rgx, rgy, 1)) goto fail;
-            }
-            {
-                const Bind b[] = {IMG(0, dmv), IMG(1, X.view[I_DDEPTH_FIELD]), IMG(2, prev), IMG(3, e->hudless_view),
-                                  IMG(4, dist), IMG(5, X.view[I_GMV_X]), IMG(6, X.view[I_GMV_Y]), BUF(7, cbk_sub)};
-                if (!run(cb, FG_FI_GAME_MV_FIELD, b, N(b), rgx, rgy, 1)) goto fail;
-            }
-            {
-                uint32_t g[2], ng, nm;
-                spd_setup(rw, rh, -1, g, &ng, &nm);
-                PyrConsts pk = {.mips = nm, .groups = ng};
-                Bind b[PYR_VIEWS + 5];
-                int nb = 0;
-                b[nb++] = (Bind)IMG(0, X.view[I_GMV_X]), b[nb++] = (Bind)IMG(1, X.view[I_GMV_Y]);
-                b[nb++] = (Bind)BUF(2, counters());
-                for (int m = 0; m < PYR_VIEWS; m++) b[nb++] = (Bind)IMG((uint16_t)(3 + m), X.pyr[m]);
-                b[nb++] = (Bind)BUF(16, cbk_sub), b[nb++] = (Bind)BUF(17, upload(&pk, sizeof pk));
-                if (!run(cb, FG_FI_GAME_PYRAMID, b, nb, g[0], g[1], 1)) goto fail;
-            }
-            {
-                const Bind b[] = {IMG(0, X.view[I_OF_VECTOR]), IMG(2, ddepth), IMG(3, prev), IMG(4, e->hudless_view),
-                                  IMG(6, X.view[I_OFMV_X]), IMG(7, X.view[I_OFMV_Y]), BUF(8, cbk_sub)};
-                if (!run(cb, FG_FI_OF_VECTOR_FIELD, b, N(b), (w / OF_BLOCK + 7) / 8, (h / OF_BLOCK + 7) / 8, 1))
-                    goto fail;
-            }
-            {
-                const Bind b[] = {IMG(0, X.view[I_GMV_X]), IMG(1, X.view[I_GMV_Y]), IMG(2, X.view[I_RECON_PREV]),
-                                  IMG(3, ddepth), IMG(4, X.view[I_RECON_INTERP]), IMG(5, X.view[I_PYRAMID]),
-                                  IMG(6, dist), IMG(7, X.view[I_DISOCC]), BUF(8, cbk_sub)};
-                if (!run(cb, FG_FI_DISOCCLUSION, b, N(b), rgx, rgy, 1)) goto fail;
-            }
-            VkImageView out_v = e->out_view[s - 1];
-            {
-                const Bind b[] = {IMG(0, X.view[I_GMV_X]), IMG(1, X.view[I_GMV_Y]), IMG(2, X.view[I_OFMV_X]),
-                                  IMG(3, X.view[I_OFMV_Y]), IMG(4, prev), IMG(5, e->hudless_view),
-                                  IMG(6, X.view[I_DISOCC]), IMG(7, X.view[I_PYRAMID]), BUF(8, counters()),
-                                  IMG(9, out_v), BUF(10, cbk_sub)};
-                if (!run(cb, FG_FI_INTERPOLATION, b, N(b), dgx, dgy, 1)) goto fail;
-            }
-            {
-                uint32_t g[2], ng, nm;
-                spd_setup(w, h, -1, g, &ng, &nm);
-                PyrConsts pk = {.mips = nm, .groups = ng};
-                Bind b[PYR_VIEWS + 4];
-                int nb = 0;
-                b[nb++] = (Bind)IMG(0, out_v), b[nb++] = (Bind)BUF(1, counters());
-                for (int m = 0; m < PYR_VIEWS; m++) b[nb++] = (Bind)IMG((uint16_t)(2 + m), X.pyr[m]);
-                b[nb++] = (Bind)BUF(15, cbk_sub), b[nb++] = (Bind)BUF(16, upload(&pk, sizeof pk));
-                if (!run(cb, FG_FI_INPAINTING_PYRAMID, b, nb, g[0], g[1], 1)) goto fail;
-            }
-            {
-                const Bind b[] = {IMG(0, X.view[I_OF_SCD]), IMG(1, X.view[I_PYRAMID]), IMG(2, e->back_view),
-                                  IMG(3, e->hudless_view), IMG(7, out_v), BUF(8, cbk_sub)};
-                if (!run(cb, FG_FI_INPAINTING, b, N(b), dgx, dgy, 1)) goto fail;
-            }
-        }
+        CheckConsts ck = {.k = {CHECK_EPS, CHECK_OFF, 1.0f / CHECK_BACK, CHECK_FROM},
+                          .d = {k.device_to_view[0], 0.0f, (float)OF_BLOCK}};
+        const Bind b[] = {IMG(0, dmv), IMG(1, ddepth), IMG(2, e->hudless_view), IMG(3, prev),
+                          IMG(4, X.view[I_DMV_CHECKED]), IMG(5, X.view[I_DDEPTH_FIELD]),
+                          BUF(6, upload(&ck, sizeof ck)), IMG(8, X.view[I_OF_VECTOR])};
+        if (!run(cb, FG_CHECK, b, N(b), rgx, rgy, 1)) goto fail;
+        if (!run_subframe(cb, &k, 1u, count, e->back_view, e->hudless_view, e->out_view)) goto fail;
+        if (count == 1u) copy_prev_src(cb, e->hudless, w, h);
+        else X.need_prev_copy = 1;
     } else {
-        VkImageCopy out_cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
-        for (uint32_t s = 0; s < count; s++)
-            if (e->out[s])
-                vkCmdCopyImage(cb, e->back, VK_IMAGE_LAYOUT_GENERAL, e->out[s], VK_IMAGE_LAYOUT_GENERAL, 1, &out_cp);
+        if (e->out) {
+            VkImageCopy out_cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
+            vkCmdCopyImage(cb, e->back, VK_IMAGE_LAYOUT_GENERAL, e->out, VK_IMAGE_LAYOUT_GENERAL, 1, &out_cp);
+        }
+        copy_prev_src(cb, e->hudless, w, h);
     }
-    // the HUD-less picture, the next frame's previous interpolation source (after all subframes read the old one)
-    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
-    vkCmdCopyImage(cb, e->hudless, VK_IMAGE_LAYOUT_GENERAL, X.img[I_PREV_SRC], VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    X.cur.k = k;
+    X.cur.count = count;
+    X.cur.back = e->back;
+    X.cur.hudless = e->hudless;
+    X.cur.back_view = e->back_view;
+    X.cur.hudless_view = e->hudless_view;
+    X.cur.reset = reset;
+    X.cur.ts_slot = ts_slot;
+    timing_mark(cb, ts_slot, 2u);
+    X.ts_next++;
+    return 1;
+fail:
+    X.failed = 1;
+    return 0;
+}
+
+int vk_ffxfg_subframe(VkCommandBuffer cb, uint32_t index, VkImage out, VkImageView out_view) {
+    if (X.failed || !X.ok || !X.cur.count || index < 2u || index > X.cur.count) return 0;
+    uint32_t q = 3u + 2u * (index - 2u);
+    timing_mark(cb, X.cur.ts_slot, q);
     barrier(cb);
-    timing(cb, 2);
+    if (!X.cur.reset) {
+        if (!run_subframe(cb, &X.cur.k, index, X.cur.count, X.cur.back_view, X.cur.hudless_view, out_view)) goto fail;
+        if (index == X.cur.count) {
+            copy_prev_src(cb, X.cur.hudless, X.w, X.h);
+            X.need_prev_copy = 0;
+        }
+    } else if (out) {
+        VkImageCopy out_cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {X.w, X.h, 1}};
+        vkCmdCopyImage(cb, X.cur.back, VK_IMAGE_LAYOUT_GENERAL, out, VK_IMAGE_LAYOUT_GENERAL, 1, &out_cp);
+        barrier(cb);
+    }
+    timing_mark(cb, X.cur.ts_slot, q + 1u);
+    X.ts_mask[X.cur.ts_slot] |= (uint8_t)(1u << (index - 2u));
     return 1;
 fail:
     X.failed = 1;

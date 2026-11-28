@@ -511,6 +511,22 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
     return ok;
 }
 
+int vk_sync_wait_gpu(uint64_t value, uint64_t timeout_ns) {
+    if (!value) return 1;
+    vk_sync_start();
+    if (value > __atomic_load_n(&issued, __ATOMIC_ACQUIRE)) return 0;
+    const VkCtx *c = vk_ctx();
+    if (!c || !c->device || !c->timeline) return 0;
+    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                              .pSemaphores = &c->timeline, .pValues = &value};
+    VkResult r = vkWaitSemaphores(c->device, &wi, timeout_ns);
+    if (r == VK_SUCCESS) return 1;
+    if (r == VK_TIMEOUT) return 0;
+    vk_device_fault_report(r);
+    rt_fatal("vk: vkWaitSemaphores failed (%d; device lost?)", (int)r);
+    return 0;
+}
+
 uint64_t vk_sync_fence_done(void) { return __atomic_load_n(&done, __ATOMIC_ACQUIRE); }
 
 uint64_t vk_sync_issued(void) { return __atomic_load_n(&issued, __ATOMIC_ACQUIRE); }

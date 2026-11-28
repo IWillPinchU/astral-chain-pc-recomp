@@ -78,7 +78,8 @@ static uint64_t frame_period(uint64_t at) {
 
 static void present_main(void *arg) {
     (void)arg;
-    uint64_t last = 0, last_queued = 0;
+    uint64_t last = 0, last_queued = 0, fg_last = 0;
+    int fg_prev_n = 0;
     plat_mutex_lock(&pl);
     for (;;) {
         while (!pending) plat_cond_wait(&pcv, &pl);
@@ -104,6 +105,20 @@ static void present_main(void *arg) {
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
                      (unsigned long long)f, (unsigned long long)j.value);
+        // Submit the remaining blits of the set before waking the replay thread (busy = 0) so Frame N+1's 3D render
+        // passes queue behind this set's generated/real blits rather than delaying them on gfx_queue.
+        int preblit = made > 0 && vk_present_swapchain_images() >= (uint32_t)(made + 3);
+        if (preblit) {
+            for (int k = 2; k <= made; k++) {
+                vk_present_fg(1, 1);
+                vk_dlssg_prepare_subframe(k);
+                vk_present_blit(vk_dlssg_image(k), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
+                vk_dlssg_prepare_subframe(0);
+            }
+            vk_present_fg(0, 1);   // the game's own frame, the last picture of its set
+            vk_present_frame_id(j.lid);
+            vk_present_blit(vk_dlssg_image(0), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
+        }
         // the frame is on the GPU up to that value; with frame generation up to its own work, since its blit waits for
         // the presents of the frame before (the built-in sleep would take that wait for the frame's work and never sleep)
         vk_lowlat_frame_gpu(j.lid, made >= 0 && j.work ? j.work : f);
@@ -113,27 +128,47 @@ static void present_main(void *arg) {
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
         if (made < 0) {
+            fg_last = 0, fg_prev_n = 0;
             wait_until(j.at);
         } else {
-            // The game's frame goes out n/(n+1) of a period after its display time, the generated ones before it at
-            // even steps from that time on (with none made, the first blit showed the game's frame: at the same time).
-            // The later blits read only frame generation's images, so the replay need not wait for them.
+            // The game's frame goes out n/(n+1) of a period after the set's anchor, the generated ones before it at
+            // even steps from the anchor on (with none made, the first blit showed the game's frame: at the same time).
+            // Wait for the first blit on the GPU (bounded to one step) so the first flip does not queue ahead of GPU
+            // completion; apply inter-set continuity only when on-target (j.at > t0) and at the same multiplier.
             uint64_t base = j.at ? j.at : t0, step = period / (uint64_t)(n + 1);
+            uint64_t max_wait = (base > t0 ? base : t0) + step;
+            if (f && t0 < max_wait) vk_sync_wait_gpu(f, max_wait - t0);
+            uint64_t t_ready = kern_now_ns();
+            uint64_t anchor = base;
+            if (fg_last && n == fg_prev_n && j.at && j.at > t0 && fg_last + step > anchor) {
+                uint64_t cont = fg_last + step;
+                uint64_t bleed = 250000ull;   // 0.25 ms/frame recovery toward base
+                anchor = cont > anchor + bleed ? cont - bleed : anchor;
+                if (anchor > base + step) anchor = base + step;
+            }
+            if (t_ready > anchor) anchor = t_ready;
+            if (anchor > max_wait) anchor = max_wait;
+            fg_prev_n = n;
             for (int k = 1; k <= made; k++) {
-                if (k > 1) vk_present_fg(1, 1);
-                if (k > 1) vk_present_blit(vk_dlssg_image(k), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
-                wait_until(base + (uint64_t)(k - 1) * step);
+                if (!preblit && k > 1) {
+                    vk_present_fg(1, 1);
+                    vk_dlssg_prepare_subframe(k);
+                    vk_present_blit(vk_dlssg_image(k), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
+                    vk_dlssg_prepare_subframe(0);
+                }
+                wait_until(anchor + (uint64_t)(k - 1) * step);
                 vk_present_flip();
             }
-            if (made > 0) {
+            if (!preblit && made > 0) {
                 vk_present_fg(0, 1);   // the game's own frame, the last picture of its set
                 vk_present_frame_id(j.lid);
                 vk_present_blit(vk_dlssg_image(0), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
             }
-            wait_until(base + (uint64_t)n * step);
+            wait_until(anchor + (uint64_t)n * step);
         }
         uint64_t t1 = kern_now_ns();
         vk_present_flip();
+        if (made >= 0) fg_last = t1;
         // AC_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
         // and with frame generation the frames made before the game's (-1: none were asked for)

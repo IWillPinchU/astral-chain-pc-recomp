@@ -99,7 +99,7 @@ static struct {
     int fmt_ok;               // -1 not checked, else for ok_wfmt and ok_hdr
     VkFormat ok_wfmt;
     int ok_hdr;
-    int armed, made, n;       // this job: the hook is set, generated frames made, asked for
+    int armed, made, n, sub_k; // this job: the hook is set, generated frames made, asked for, next subframe index
     int evaluated;            // this job: NGX evaluated the frame (its history now ends with it)
     int prev_shown;           // the previous job showed frame generation's frames: its history follows on
     uint64_t last_id;         // the game frame NGX last evaluated (VkFgFrame.frame_id): a gap starts a new history
@@ -603,17 +603,14 @@ static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *
         barrier(cb);
     }
     int reset = f->reset || fresh || !G.prev_shown || f->frame_id != G.last_id + 1;
-    if (G.meth == M_FSR) {   // AMD FSR 3: optical flow once, then interpolation and inpainting for each generated frame
+    if (G.meth == M_FSR) {   // AMD FSR 3: Blit 1 runs optical flow and subframe 1; subframes 2..n run in Blits 2..n
         FfxFgEval e = {.back = G.real.img, .back_view = G.real.view, .hudless = G.hud.img, .hudless_view = G.hud.view,
+                       .out = G.gen[0].img, .out_view = G.gen[0].view,
                        .count = (uint32_t)G.n, .format = G.fmt, .w = G.w, .h = G.h,
                        .depth = f->depth_view, .mv = f->mv_view, .rw = f->rw, .rh = f->rh,
                        .jitter = {f->jitter[0], f->jitter[1]}, .near_z = f->near_z, .far_z = f->far_z,
                        .fov_y = f->fov_y, .dt_ms = (float)G.period_ns / 1e6f, .reset = reset, .frame_id = f->frame_id,
                        .pq = G.hdr, .peak_nits = (float)cfg_double("AC_HDR_PEAK_NITS")};
-        for (int k = 0; k < G.n; k++) {
-            e.out[k] = G.gen[k].img;
-            e.out_view[k] = G.gen[k].view;
-        }
         if (!vk_ffxfg_evaluate(cb, &e)) {
             fail("AMD FSR 3 frame generation");
             return src;
@@ -696,8 +693,32 @@ static void log_state(int why, int n, int meth, const char *detail) {
     else rt_log("dlssg: frame generation %s%s", WHY[why], detail);
 }
 
+static VkImage record_subframe(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt) {
+    (void)slot;
+    int k = G.sub_k;
+    G.sub_k = 0;
+    if (G.meth != M_FSR || k < 2 || k > G.n) return src;
+    if (!vk_ffxfg_subframe(cb, (uint32_t)k, G.gen[k - 1].img, G.gen[k - 1].view)) {
+        fail("AMD FSR 3 frame generation");
+        *fmt = G.fmt;
+        return G.real.img;
+    }
+    *fmt = G.fmt;
+    return G.gen[k - 1].img;
+}
+
+void vk_dlssg_prepare_subframe(int k) {
+    if (G.meth == M_FSR && k >= 2 && k <= G.n) {
+        G.sub_k = k;
+        vk_present_pre_record(record_subframe);
+    } else {
+        G.sub_k = 0;
+        vk_present_pre_record(NULL);
+    }
+}
+
 int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, uint32_t h, uint64_t period_ns) {
-    G.armed = 0, G.made = 0, G.evaluated = 0;
+    G.armed = 0, G.made = 0, G.evaluated = 0, G.sub_k = 0;
     G.meth = f->on ? method() : M_NONE;
     int s = G.meth ? setting() : 0;
     int max = s ? max_of(G.meth) : 0, hdr = vk_hdr_active();

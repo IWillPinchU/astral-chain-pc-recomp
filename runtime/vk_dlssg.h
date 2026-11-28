@@ -52,6 +52,9 @@ void vk_dlssg_collect(VkFgFrame *f);
 // its window texture again meanwhile).
 int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, uint32_t h, uint64_t period_ns);
 int vk_dlssg_end(void);
+// Arms (k >= 2) or clears (k <= 0) the per-blit pre-record hook for generated frame k (FSR 3 records subframe k in
+// blit k's command buffer; no-op for DLSS, which already recorded all subframes in blit 1).
+void vk_dlssg_prepare_subframe(int k);
 VkImage vk_dlssg_image(int k);
 VkFormat vk_dlssg_format(void);       // of vk_dlssg_image's images: the window texture's, or HDR10 (A2B10G10R10)
 // gfx_present.c: img is one of frame generation's HDR10 pictures (made with an HDR10 swapchain), which hold the

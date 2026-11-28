@@ -159,10 +159,11 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
-static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
-static uint32_t g_flip_idx;
-static uint64_t g_blit_lid, g_flip_lid;   // the low-latency frame (vk_lowlat.c) of the next blit and of the waiting present
-static int g_blit_oob, g_flip_oob;        // the same for the out-of-band queue (vk_present_fg)
+typedef struct { uint32_t idx; uint64_t lid; int oob; } FlipSlot;
+static FlipSlot g_flip_q[FRAMES];         // FIFO of deferred blits waiting for vk_present_flip
+static int g_flip_head, g_flip_n;
+static uint64_t g_blit_lid;               // the low-latency frame (vk_lowlat.c) of the next blit
+static int g_blit_oob;                    // the same for the out-of-band queue (vk_present_fg)
 static int g_blit_more;                   // the next blit shows a further picture of a game frame (vk_present_fg)
 
 // ---- AC_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
@@ -303,28 +304,32 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
-// Queues the present of a blit vk_present_blit left waiting (g_pl held). A swapchain rebuild and the next blit flush it
-// first; the device release drops it.
-static void flip_locked(void) {
-    if (!g_flip_on) return;
-    g_flip_on = 0;
+// Queues the present of the oldest deferred blit waiting in g_flip_q (g_pl held). A swapchain rebuild and a non-
+// deferred present flush all queued blits first; the device release drops them.
+static void flip_one_locked(void) {
+    if (!g_flip_n) return;
+    FlipSlot s = g_flip_q[g_flip_head];
+    g_flip_head = (g_flip_head + 1) % FRAMES;
+    g_flip_n--;
     if (!g_sc) return;
     VkPresentIdKHR pid_info;
     uint64_t pid;
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                           .pNext = vk_lowlat_flip_begin(g_flip_lid, &pid_info, &pid),   // Reflex: the frame's present ID
-                           .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1,
-                           .pSwapchains = &g_sc, .pImageIndices = &g_flip_idx};
+                           .pNext = vk_lowlat_flip_begin(s.lid, &pid_info, &pid),   // Reflex: the frame's present ID
+                           .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[s.idx], .swapchainCount = 1,
+                           .pSwapchains = &g_sc, .pImageIndices = &s.idx};
     // frame generation's frames from the out-of-band queue (vk_device.c), which only this thread uses, under g_pl
-    VkQueue oob = g_flip_oob ? vk_oob_present_queue() : VK_NULL_HANDLE;
+    VkQueue oob = s.oob ? vk_oob_present_queue() : VK_NULL_HANDLE;
     if (!oob) vk_queue_lock();
     VkResult r = vkQueuePresentKHR(oob ? oob : vk_ctx()->gfx_queue, &pi);
     if (!oob) vk_queue_unlock();
-    g_flip_oob = 0;
-    vk_lowlat_flip_end(g_flip_lid, pid);
-    g_flip_lid = 0;
+    vk_lowlat_flip_end(s.lid, pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+}
+
+static void flip_all_locked(void) {
+    while (g_flip_n) flip_one_locked();
 }
 
 static void free_capture(void) {
@@ -338,7 +343,7 @@ static void free_capture(void) {
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
-    flip_locked();   // the acquired image goes out before its swapchain is replaced
+    flip_all_locked();   // the acquired images go out before their swapchain is replaced
     VkCtx *c = vk_ctx();
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
@@ -361,9 +366,9 @@ static int create_swapchain(void) {
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     uint32_t count = caps.minImageCount + 1;
-    // frame generation (vk_dlssg.c): its pictures go out a few milliseconds apart, and in FIFO each one waits for a
-    // display refresh, so the acquire of the next would wait for one too
-    if (vk_dlssg_scene_wanted()) count += 3;
+    // frame generation (vk_dlssg.c): its pictures go out a few milliseconds apart, and up to a full set may be queued
+    // on the GPU before flipping, so leave headroom for in-flight blits
+    if (vk_dlssg_scene_wanted()) count += 4;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
@@ -648,7 +653,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (plat_cas32(&g_closing, 0, 0)) goto out;
-    flip_locked();
+    if (!defer || g_flip_n >= FRAMES) flip_all_locked();
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -812,13 +817,11 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
-        g_flip_on = 1;
-        g_flip_idx = idx;
-        g_flip_lid = g_blit_lid;   // the present carries the frame of its blit
+        g_flip_q[(g_flip_head + g_flip_n) % FRAMES] = (FlipSlot){idx, g_blit_lid, g_blit_oob};
+        g_flip_n++;
         g_blit_lid = 0;
-        g_flip_oob = g_blit_oob;
         g_blit_oob = g_blit_more = 0;
-        if (!defer) flip_locked();
+        if (!defer) flip_one_locked();
     } else {
         vk_device_fault_report(r);
         rt_log("gfx: present submit failed (%d)", (int)r);
@@ -834,6 +837,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         if (menu_shot == g_present_shot) g_present_shot[0] = 0;
     }
 out:
+    g_blit_lid = 0;
+    g_blit_oob = g_blit_more = 0;
     plat_rmutex_unlock(&g_pl);
 }
 
@@ -847,8 +852,15 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 
 void vk_present_flip(void) {
     plat_rmutex_lock(&g_pl);
-    if (!plat_cas32(&g_closing, 0, 0)) flip_locked();
+    if (!plat_cas32(&g_closing, 0, 0)) flip_one_locked();
     plat_rmutex_unlock(&g_pl);
+}
+
+uint32_t vk_present_swapchain_images(void) {
+    plat_rmutex_lock(&g_pl);
+    uint32_t n = g_sc_n;
+    plat_rmutex_unlock(&g_pl);
+    return n;
 }
 
 VkSwapchainKHR vk_present_lock(void) {
@@ -894,7 +906,7 @@ static void release_swapchain_on_close(void) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
-        g_flip_on = 0;
+        g_flip_head = g_flip_n = 0;
         destroy_swapchain_locked(c);
     }
     plat_rmutex_unlock(&g_pl);
@@ -908,7 +920,7 @@ void gfx_window_release_vk(void) {
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
-        g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
+        g_flip_head = g_flip_n = 0;   // their blits are done (device idle); the swapchain goes away unpresented
         menu_vk_release();
         vk_fsr_release();
         vk_color_release();

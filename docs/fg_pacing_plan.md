@@ -7,7 +7,7 @@ Detailed design tracker for three independent fixes covering off-grid simulation
 | Fix | Scope | Primary Files | Status |
 | :--- | :--- | :--- | :--- |
 | **Fix 1** | Off-grid frame-time stepping (`frame_paced_ms`) | `runtime/frame_rate.c` | **Committed** |
-| **Fix 2** | Per-blit FSR 3 subframe recording + GPU-anchored pacing | `runtime/vk_ffxfg.h`, `runtime/vk_ffxfg.c`, `runtime/vk_dlssg.c`, `runtime/vk.h`, `runtime/vk_sync.c`, `runtime/vk_backend.c` | Planned |
+| **Fix 2** | Per-blit FSR 3 subframe recording + GPU-anchored pacing | `runtime/vk_ffxfg.h`, `runtime/vk_ffxfg.c`, `runtime/vk_dlssg.h`, `runtime/vk_dlssg.c`, `runtime/vk.h`, `runtime/vk_sync.c`, `runtime/gfx_present.c`, `runtime/vk_backend.c` | **Committed** |
 | **Fix 3** | Reflex VRR refresh-cap adjustment under `FIFO` | `runtime/nvn_api_obj.c`, `runtime/frame_rate.c`, `runtime/vk_lowlat.c`, `runtime/vk_dlssg.c` | Planned |
 
 ---
@@ -77,16 +77,17 @@ Two issues inside `vk_backend.c:present_main` and `vk_ffxfg.c` limit subframe sm
 - **Last subframe (`s == n`) or `reset` frame:** Copies `G.hud -> I_PREV_SRC` after reading the previous frame.
 - **Safety with async replay (`busy = 0` after Blit 1):** Subframes `s >= 2` **only** read `vk_ffxfg.c`'s private internal images (`I_DMV_CHECKED`, `I_DDEPTH_FIELD`, `I_DDEPTH`, `I_RECON_PREV`, `I_OF_VECTOR`, `I_OF_SCD`, `I_PREV_SRC`) and `vk_dlssg.c`'s private copies (`G.real`, `G.hud`), which Blit 1 already finalized on `c->gfx_queue`. Replay of frame `N + 1` never touches these buffers until the next `vk_dlssg_begin` after `vk_present_drain()`. (Same lifecycle guarantee already used by `G.real` and `G.gen[0..n-1]`.)
 
-#### Part B: Direct GPU Wait + Anchored Schedule (`vk.h`, `vk_sync.c`, `vk_backend.c`)
+#### Part B: Direct GPU Wait, Preblit Queueing & Anchored Schedule (`vk.h`, `vk_sync.c`, `gfx_present.c`, `vk_backend.c`)
 1. Add `int vk_sync_wait_gpu(uint64_t value, uint64_t timeout_ns)` in `vk_sync.c` calling `vkWaitSemaphores` directly on `c->timeline` for `value` (no `PERF_FENCE` accounting, no CPU completion callback dependency).
-2. In `vk_backend.c:present_main` inside the `made >= 0` (FG active) branch, **after `busy = 0` is broadcast**:
-   - Compute `base = j.at ? j.at : t0`, `step = period / (uint64_t)(n + 1)`, `max_anchor = base + step`.
-   - Call `vk_sync_wait_gpu(f, timeout)` bounded by `max_anchor - now`, then read `t_ready = kern_now_ns()`.
+2. Add a multi-entry deferred flip FIFO (`g_flip_q[FRAMES]`) and `vk_present_swapchain_images()` in `gfx_present.c` (with `count += 4` swapchain images under FG) so `present_main` can submit `gen[1..n]` and `real` blits onto `gfx_queue` **before** releasing `busy = 0`, preventing Frame `N + 1`'s 3D replay from queuing ahead of `real(N)`.
+3. In `vk_backend.c:present_main` inside the `made >= 0` (FG active) branch:
+   - Compute `base = j.at ? j.at : t0`, `step = period / (uint64_t)(n + 1)`, `max_wait = max(base, t0) + step`.
+   - Call `vk_sync_wait_gpu(f, max_wait - t0)` bounded by `max_wait`, then read `t_ready = kern_now_ns()`.
    - Compute `anchor`:
      - Start at `base`.
-     - If `fg_last` (previous set's final `real` flip timestamp) gives `fg_last + step > anchor`, pull `anchor` toward `fg_last + step` minus a `0.25 ms` per-frame bleed-back so inter-set spacing (`real(N-1) → gen[0](N)`) stays even while transient spikes recover without sticking as latency.
-     - Raise `anchor = max(anchor, t_ready)` and clamp `anchor <= max_anchor`.
-   - Flip `gen[0..n-1]` and `real` against `anchor + (k - 1) * step` and `anchor + n * step`, storing `fg_last = t1`. Clear `fg_last = 0` whenever `made < 0`.
+     - If `fg_last` (previous set's final `real` flip timestamp) gives `fg_last + step > anchor` **and** the frame is on-target (`j.at && j.at > t0`) at the same multiplier (`n == fg_prev_n`), pull `anchor` toward `fg_last + step` minus a `0.25 ms` per-frame bleed-back (capped at `base + step`) so inter-set spacing stays even without latching into backpressured drift across `4x → 3x` switches.
+     - Raise `anchor = max(anchor, t_ready)` and clamp `anchor <= max_wait`.
+   - Flip `gen[0..n-1]` and `real` in FIFO order against `anchor + (k - 1) * step` and `anchor + n * step`, storing `fg_last = t1` and `fg_prev_n = n`. Clear `fg_last = 0, fg_prev_n = 0` whenever `made < 0`.
 
 ### Verification
 - Build & probes (`--probe-cfg`, `--probe-window`, `--probe-services`).

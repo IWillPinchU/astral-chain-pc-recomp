@@ -9,8 +9,8 @@
 #define FFXFG_MAX_GEN 5
 
 typedef struct {
-    VkImage back, hudless, out[FFXFG_MAX_GEN];         // with HUD, without HUD, generated frames: w x h
-    VkImageView back_view, hudless_view, out_view[FFXFG_MAX_GEN];   // sampled (back, hudless); sampled and storage (out)
+    VkImage back, hudless, out;                        // with HUD, without HUD, generated frame 1: w x h
+    VkImageView back_view, hudless_view, out_view;     // sampled (back, hudless); sampled and storage (out)
     uint32_t count;                                    // frames generated between previous and current (1 .. FFXFG_MAX_GEN)
     VkFormat format;                   // of back, hudless, and out: window texture (RGBA8) or HDR10 (A2B10G10R10)
     uint32_t w, h;
@@ -30,8 +30,12 @@ typedef struct {
 // is logged once.
 int vk_ffxfg_supported(void);
 int vk_ffxfg_failed(void);   // set-up or a frame failed: FSR 3 frame generation is off for the run
-// Records the optical flow and the interpolation into cb (no render pass open, every image in GENERAL before and
-// after) and writes the generated frames into e->out[0..count-1]. 0: it failed and is off for the rest of the run (logged).
+// Records prepare, optical flow, setup, motion-vector check, and the first generated frame (index 1 of count) into cb
+// (no render pass open, every image in GENERAL before and after), writing into e->out. On reset or count == 1, also
+// updates the previous interpolation source. 0: failed and off for the rest of the run (logged).
 int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e);
+// Records generated frame index (2 .. count) of the current game frame into cb, writing into out / out_view (every
+// image in GENERAL before and after). On index == count, updates the previous interpolation source. 0: failed.
+int vk_ffxfg_subframe(VkCommandBuffer cb, uint32_t index, VkImage out, VkImageView out_view);
 void vk_ffxfg_release(void);    // its images go (deferred); the next evaluation makes them again
 void vk_ffxfg_shutdown(void);   // the device idle: every object goes at once
