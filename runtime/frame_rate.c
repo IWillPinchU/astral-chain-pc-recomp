@@ -48,6 +48,8 @@ static _Atomic uint32_t g_fps_ticks;      // whole ticks of this game frame
 static _Atomic uint32_t g_fps_step_bits;  // the game's step this frame (30 fps units, a float)
 static double g_fps_rem;                  // what the whole ticks left of the steps (game thread only)
 static double g_fps_debt_ms;              // frame time not yet handed out as whole present periods (game thread only)
+static double g_fps_avg_ms;               // smoothed gameplay frame time for detecting off-grid pacing (game thread only)
+static int g_fps_on_grid = 1;             // 1: snap dt_ms to whole fps_hz periods; 0: pass dt_ms through (game thread only)
 static volatile int in_cutscene;          // the game's fixed-step flag at the last timer call
 
 static int fps60_on = -1, fps_hz;
@@ -502,6 +504,8 @@ void rt_fps_timer(Cpu *c) {
         timer_switches = switches;
         cutscene_report();
         in_cutscene = cut60_now = cut_exact_now = movie_now = fixed30 = held_rush = 0;
+        g_fps_avg_ms = 0;
+        g_fps_on_grid = 1;
     }
     int movie = fixed && movie_playing();       // a full-screen movie keeps its cutscene at the 30 fps hold
     int cut60 = fixed && !movie;
@@ -512,6 +516,8 @@ void rt_fps_timer(Cpu *c) {
     if (fixed) {
         step = cut60 ? cutscene_step(dt_ms, first) : held_step(dt_ms, first);
         g_fps_debt_ms = 0;
+        g_fps_avg_ms = 0;
+        g_fps_on_grid = 1;
     } else {
         double s = frame_paced_ms(dt_ms) * *(float volatile *)(t + 0xDC);
         float *ov = *(float *volatile *)((uintptr_t)MOD_MAIN_BASE + 0xDC0F10ull);   // main+0x8A9570's float
@@ -546,6 +552,8 @@ void rt_fps_timer_first(Cpu *c) {
     if (c->x[8]) return;
     g_fps_rem = 0;
     g_fps_debt_ms = 0;
+    g_fps_avg_ms = 0;
+    g_fps_on_grid = 1;
     uint8_t *t = (uint8_t *)(uintptr_t)c->x[19];
     float step = *(float volatile *)(t + 0xD0);
     fps_publish(step > 0.0f ? step : 1.0f);
@@ -555,14 +563,30 @@ void rt_fps_timer_first(Cpu *c) {
 // frame lasts whole present periods, but the time the timer measures jitters by a millisecond or two around them. A
 // step that follows the jitter moves objects by uneven amounts between evenly shown frames (judder). So the time is
 // handed out in whole periods, and what rounding leaves is carried to the next frame: the sum stays the wall time.
-// A frame outside a quarter to four and a half periods (a load, a debugger, a menu that does not present) is used as
-// measured and drops the carry.
+// When frames are steadily paced off-grid (e.g. DXGI mailbox at 55/41 fps, GPU-bound, or VRR-capped below fps_hz),
+// snapping to 60 Hz periods would inject periodic 2x steps; once the smoothed frame time drifts past 5% of a period
+// (with hysteresis back below 2.5%), pass dt_ms through directly. A frame outside a quarter to four and a half periods
+// (a load, a debugger, a menu that does not present) resets the state and is used as measured.
 static double frame_paced_ms(double dt_ms) {
     double period = 1000.0 / (fps_hz ? fps_hz : 60);
     if (!(dt_ms >= 0.25 * period && dt_ms <= 4.5 * period)) {
         g_fps_debt_ms = 0;
+        g_fps_avg_ms = 0;
+        g_fps_on_grid = 1;
         return dt_ms;
     }
+    g_fps_avg_ms = g_fps_avg_ms > 0.0 ? g_fps_avg_ms * 0.875 + dt_ms * 0.125 : dt_ms;
+    double nearest = floor(g_fps_avg_ms / period + 0.5);
+    if (nearest < 1.0) nearest = 1.0;
+    double err = fabs(g_fps_avg_ms - nearest * period) / period;
+    if (g_fps_on_grid && err > 0.05) {
+        g_fps_on_grid = 0;
+        g_fps_debt_ms = 0;
+    } else if (!g_fps_on_grid && err < 0.025) {
+        g_fps_on_grid = 1;
+        g_fps_debt_ms = 0;
+    }
+    if (!g_fps_on_grid) return dt_ms;
     double d = g_fps_debt_ms + dt_ms;
     int n = (int)floor(d / period + 0.5);
     if (n < 1) n = 1;
