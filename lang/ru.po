@@ -517,8 +517,10 @@ msgctxt "UI_MENU_FRAMEGEN"
 msgid "Frame generation"
 msgstr "Генерация кадров"
 
+#, fuzzy
+#| msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
 msgctxt "UI_MENU_FRAMEGEN_DESC"
-msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
+msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series, or AMD FSR 3). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
 msgstr "Кадры между кадрами игры, для более плавной картинки; сама игра сохраняет свою частоту кадров. 2x показывает один кадр между двумя кадрами игры, 3x и 4x — два и три (NVIDIA DLSS на серии RTX 50). «Автоматически» заполняет частоту обновления экрана. Нужен работающий апскейлер. Добавляет около половины кадра задержки; на видеокартах NVIDIA вместе с ней работает NVIDIA Reflex, чтобы сократить остальную, что бы ни было выбрано в «Низкая задержка», и тогда включение требует перезапуска."
 
 msgctxt "UI_MENU_FRAMEGEN_NEEDS_TAA"
@@ -533,8 +535,10 @@ msgctxt "UI_MENU_FRAMEGEN_METHOD"
 msgid "Frame generation method"
 msgstr "Метод генерации кадров"
 
+#, fuzzy
+#| msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, 2x. Automatic takes DLSS where it can run, else FSR 3."
 msgctxt "UI_MENU_FRAMEGEN_METHOD_DESC"
-msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, 2x. Automatic takes DLSS where it can run, else FSR 3."
+msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, up to 4x. Automatic takes DLSS where it can run, else FSR 3."
 msgstr "Как создаются промежуточные кадры. NVIDIA DLSS: серия RTX 40 или новее, с библиотекой генерации кадров NVIDIA (nvngx_dlssg.dll 310.4.0 или новее) рядом с игрой, до 4x. AMD FSR 3: большинство современных видеокарт, 2x. «Автоматически» выбирает DLSS там, где он работает, иначе FSR 3."
 
 msgctxt "UI_MENU_FRAMEGEN_METHOD_DLSS"

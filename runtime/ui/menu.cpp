@@ -655,7 +655,7 @@ static void rows_upscaling(void) {
         if (vk_dlaa_running()) opt_disable_next(UI_MENU_AA_BY_UPSCALER);
         opt_choice_list("AC_ANTI_ALIASING", UI_MENU_AA, av, an, 2, UI_MENU_AA_DESC, cfg_smaa() ? 1 : 0);
     }
-    {   // frame generation (vk_dlssg.c): 3x and 4x where NVIDIA DLSS makes that many (the RTX 50 series), 2x with FSR 3
+    {   // frame generation (vk_dlssg.c): 3x and 4x where the method makes that many (RTX 50 DLSS, or FSR 3)
         static const char *const fv[] = {"off", "auto", "2x", "3x", "4x"};
         const char *fn[] = {menu_text(UI_MENU_UPSCALING_OFF), menu_text(UI_MENU_UPSCALING_AUTO), "2x", "3x", "4x"};
         const char *fg = cfg_value("AC_FRAME_GENERATION");

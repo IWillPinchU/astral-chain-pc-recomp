@@ -518,8 +518,10 @@ msgctxt "UI_MENU_FRAMEGEN"
 msgid "Frame generation"
 msgstr "帧生成"
 
+#, fuzzy
+#| msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
 msgctxt "UI_MENU_FRAMEGEN_DESC"
-msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
+msgid "Frames made between the game's own, for a smoother picture; the game itself keeps its frame rate. 2x shows one frame between two of the game's, 3x and 4x two and three (NVIDIA DLSS on the RTX 50 series, or AMD FSR 3). Automatic fills the display's refresh rate. Needs an upscaler running. It adds about half a frame of latency; on NVIDIA cards NVIDIA Reflex runs with it to keep the rest down, whatever Low latency says, and turning it on then takes a restart."
 msgstr "在游戏的帧之间生成新帧，使画面更流畅；游戏本身保持原有帧率。2x 在游戏的两帧之间显示一帧，3x 和 4x 显示两帧和三帧（RTX 50 系列上的 NVIDIA DLSS）。自动会填满显示器的刷新率。需要正在运行的超分辨率。会增加约半帧的延迟；在 NVIDIA 显卡上，无论“低延迟”如何设置，NVIDIA Reflex 都会随之运行以减少其余延迟，此时开启需要重启。"
 
 msgctxt "UI_MENU_FRAMEGEN_NEEDS_TAA"
@@ -534,8 +536,10 @@ msgctxt "UI_MENU_FRAMEGEN_METHOD"
 msgid "Frame generation method"
 msgstr "帧生成方式"
 
+#, fuzzy
+#| msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, 2x. Automatic takes DLSS where it can run, else FSR 3."
 msgctxt "UI_MENU_FRAMEGEN_METHOD_DESC"
-msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, 2x. Automatic takes DLSS where it can run, else FSR 3."
+msgid "How the frames between are made. NVIDIA DLSS: RTX 40 series or newer, with NVIDIA's frame generation library (nvngx_dlssg.dll 310.4.0 or newer) next to the game, up to 4x. AMD FSR 3: most recent GPUs, up to 4x. Automatic takes DLSS where it can run, else FSR 3."
 msgstr "中间帧的生成方式。NVIDIA DLSS：RTX 40 系列或更新的显卡，游戏旁边需有 NVIDIA 的帧生成库（nvngx_dlssg.dll 310.4.0 或更新），最高 4x。AMD FSR 3：大多数较新的显卡，2x。自动会在 DLSS 可用时使用 DLSS，否则使用 FSR 3。"
 
 msgctxt "UI_MENU_FRAMEGEN_METHOD_DLSS"

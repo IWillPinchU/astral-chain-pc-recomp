@@ -141,7 +141,7 @@ static const CfgMeta metas[] = {
     {"ANTI_ALIASING", "smaa", "off|smaa", LIVE},
     // frame generation (vk_dlssg.c): NGX is loaded at start when it is on (vk_dlaa_wanted); live from then on
     {"FRAME_GENERATION", "off", "off|auto|2x|3x|4x", LIVE},
-    // vk_dlssg.c: automatic takes NVIDIA DLSS where NGX offers it, else AMD FSR 3 (vk_ffxfg.c, 2x); live between them
+    // vk_dlssg.c: automatic takes NVIDIA DLSS where NGX offers it, else AMD FSR 3 (vk_ffxfg.c, up to 4x); live between them
     {"FRAME_GENERATION_METHOD", "auto", "auto|dlss|fsr3", LIVE},
     {"ASPECT", "wide", "fit|stretch|wide", LIVE}, {"FOV", "100", "70..140", LIVE},
     {"DRAW_DISTANCE", "100", "100..400", LIVE},   // resolution.c res_drawdist_live: on what loads after a change

@@ -298,7 +298,7 @@
 # the same picture as before, and saved so. The old dlss line is no longer read.
 # Frame generation: frames made between the game's own, for a smoother picture; the game keeps its frame rate (fps)
 # and its timing. off (the default), 2x (one frame between two of the game's), 3x or 4x (two or three: NVIDIA DLSS on
-# the RTX 50 series), or auto (as many as the display's refresh rate holds: 4x at 60 fps on a 240 Hz display). Needs a
+# the RTX 50 series, or AMD FSR 3), or auto (as many as the display's refresh rate holds: 4x at 60 fps on a 240 Hz display). Needs a
 # temporal upscaler running (upscaling, in any mode): its motion vectors and depth are what frame generation follows.
 # The game's frames are shown a little later, behind the generated ones (8.3 ms at 60 fps with 2x, 12.5 ms with 4x);
 # on an NVIDIA card NVIDIA Reflex runs with frame generation whatever low_latency says, to keep the rest of the delay
@@ -312,7 +312,7 @@
 # - dlss: NVIDIA DLSS Frame Generation, up to 4x; needs an NVIDIA RTX 40 or newer GPU and nvngx_dlssg.dll 310.4.0 or
 #   newer from NVIDIA's DLSS SDK next to astralchain.exe (the older copy some drivers carry is refused: the log says
 #   so; on Linux the SDK's libnvidia-ngx-dlssg.so.<version> next to astralchain).
-# - fsr3: AMD FSR 3.1.4 frame generation, 2x, built in: most recent GPUs (AMD, NVIDIA, Intel). It costs the GPU more
+# - fsr3: AMD FSR 3.1.4 frame generation, up to 4x, built in: most recent GPUs (AMD, NVIDIA, Intel). It costs the GPU more
 #   than DLSS's: about 9 ms per frame made at 2560x1440 on an Intel Arc 140T, so on a small GPU the game's own frame
 #   rate drops with it (57 to 50 fps there); a lower output_res makes it cheaper.
 # A method that fails is turned off for the run; auto then goes on with the other one. Changes apply at once.

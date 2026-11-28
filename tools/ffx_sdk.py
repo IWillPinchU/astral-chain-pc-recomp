@@ -210,13 +210,124 @@ def license_path():
     return fetch() / 'LICENSE.txt'
 
 
+# Frame interpolation headers overridden at compile time so cbFI._pad1 supplies the per-subframe interpolation factor
+# t = k / (n + 1) instead of hardcoded 0.5f, allowing 3x/4x while keeping toolchain/ffx-sdk unmodified and SHA-256 checked.
+FG_PATCHES = {
+    'ffx_frameinterpolation_callbacks_glsl.h': (
+        ('        FfxInt32        _pad1;\n',
+         '        FfxFloat32      interpFactor;\n'),
+        ('    FfxFloat32 MaxLuminance()\n    {\n        return cbFI.minMaxLuminance[1];\n    }\n',
+         '    FfxFloat32 MaxLuminance()\n    {\n        return cbFI.minMaxLuminance[1];\n    }\n\n'
+         '    FfxFloat32 InterpFactor()\n    {\n        return cbFI.interpFactor;\n    }\n'),
+    ),
+    'ffx_frameinterpolation_reconstruct_previous_depth.h': (
+        ('    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * 0.5f, RenderSize());',
+         '    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * (1.0f - InterpFactor()), RenderSize());'),
+    ),
+    'ffx_frameinterpolation_game_motion_vector_field.h': (
+        ('    const FfxFloat32x2 fMotionVectorHalf = fGameMotionVector * 0.5f;',
+         '    const FfxFloat32x2 fMotionVectorHalf = fGameMotionVector * (1.0f - InterpFactor());'),
+        ('        const FfxUInt32x2 packedVectorPrimary = PackVectorFieldEntries(true, uHighPriorityFactorPrimary, uLowPriorityFactor, fMotionVectorHalf);',
+         '        const FfxUInt32x2 packedVectorPrimary = PackVectorFieldEntries(true, uHighPriorityFactorPrimary, uLowPriorityFactor, fGameMotionVector);'),
+        ('            const FfxUInt32x2 packedVectorSecondary = PackVectorFieldEntries(false, uHighPriorityFactorSecondary, uLowPriorityFactor, fMotionVectorHalf);',
+         '            const FfxUInt32x2 packedVectorSecondary = PackVectorFieldEntries(false, uHighPriorityFactorSecondary, uLowPriorityFactor, fGameMotionVector);'),
+    ),
+    'ffx_frameinterpolation_optical_flow_vector_field.h': (
+        ('    FfxFloat32x2 fMotionVectorHalf = fOpticalFlowVector * 0.5f;',
+         '    FfxFloat32x2 fMotionVectorHalf = fOpticalFlowVector * (1.0f - InterpFactor());'),
+        ('        const FfxUInt32x2 packedVectorPrimary = PackVectorFieldEntries(true, uHighPriorityFactor, uLowPriorityFactor, fMotionVectorHalf);',
+         '        const FfxUInt32x2 packedVectorPrimary = PackVectorFieldEntries(true, uHighPriorityFactor, uLowPriorityFactor, fOpticalFlowVector);'),
+    ),
+    'ffx_frameinterpolation_disocclusion_mask.h': (
+        ('    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth);\n'
+         '    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth);',
+         '    const FfxFloat32 t = InterpFactor();\n'
+         '    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector * t, fDilatedDepth);\n'
+         '    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector * (1.0f - t), fDilatedDepth);'),
+        ('    // Avoid false disocclusion if primary game vector pointer outside screen area\n'
+         '    const FfxFloat32x2 fSrcMotionVector   = gameMv.fMotionVector * 2.0f;\n'
+         '    const FfxInt32x2   iSamplePosPrevious = FfxInt32x2((fDepthUv + fSrcMotionVector) * RenderSize());\n'
+         '    fDisocclusionMask.x = ffxSaturate(fDisocclusionMask.x + FfxFloat32(!IsOnScreen(iSamplePosPrevious, RenderSize())));\n\n'
+         '    const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - fSrcMotionVector) * RenderSize());\n'
+         '    fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));',
+         '    // Avoid false disocclusion if primary game vector pointer outside screen area\n'
+         '    const FfxInt32x2 iSamplePosPrevious = FfxInt32x2((fDepthUv + gameMv.fMotionVector * (2.0f * t)) * RenderSize());\n'
+         '    fDisocclusionMask.x = ffxSaturate(fDisocclusionMask.x + FfxFloat32(!IsOnScreen(iSamplePosPrevious, RenderSize())));\n\n'
+         '    const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - gameMv.fMotionVector * (2.0f * (1.0f - t))) * RenderSize());\n'
+         '    fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));'),
+    ),
+    'ffx_frameinterpolation.h': (
+        ('    // game MV are top left aligned, the function scales them to render res UV\n'
+         '    VectorFieldEntry gameMv;\n'
+         '    LoadInpaintedGameFieldMv(fUvInInterpolationRect, gameMv);\n\n'
+         '    // OF is done on the back buffers which already have black bars\n'
+         '    VectorFieldEntry ofMv;\n'
+         '    SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);\n\n'
+         '    // Binarize disucclusion factor\n'
+         '    FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInInterpolationRect).xy), FfxFloat32x2(1.0, 1.0)));\n\n'
+         '    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel\n'
+         '    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel\n\n'
+         '    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());\n'
+         '    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());',
+         '    const FfxFloat32 fInterpT = InterpFactor();\n\n'
+         '    // game MV are top left aligned, the function scales them to render res UV\n'
+         '    VectorFieldEntry gameMv;\n'
+         '    LoadInpaintedGameFieldMv(fUvInInterpolationRect, gameMv);\n'
+         '    gameMv.bPosOutside = !IsUvInside(fUvInInterpolationRect + gameMv.fMotionVector * fInterpT);\n'
+         '    gameMv.bNegOutside = !IsUvInside(fUvInInterpolationRect - gameMv.fMotionVector * (1.0f - fInterpT));\n\n'
+         '    // OF is done on the back buffers which already have black bars\n'
+         '    VectorFieldEntry ofMv;\n'
+         '    SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);\n\n'
+         '    // Binarize disucclusion factor\n'
+         '    FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInInterpolationRect).xy), FfxFloat32x2(1.0, 1.0)));\n\n'
+         '    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fInterpT * fUvLetterBoxScale, DisplaySize());\n'
+         '    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * (1.0f - fInterpT) * fUvLetterBoxScale, DisplaySize());\n\n'
+         '    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fInterpT * fUvLetterBoxScale, DisplaySize());\n'
+         '    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * (1.0f - fInterpT) * fUvLetterBoxScale, DisplaySize());'),
+        ('        FfxFloat32 t = 0.5f;\n'
+         '        t += 0.5f * (1 - (fDisocclusionFactor.x));\n'
+         '        t -= 0.5f * (1 - (fDisocclusionFactor.y));',
+         '        FfxFloat32 t = fInterpT;\n'
+         '        t += (1.0f - fInterpT) * (1 - (fDisocclusionFactor.x));\n'
+         '        t -= fInterpT * (1 - (fDisocclusionFactor.y));'),
+        ('        FfxFloat32 ofT = 0.5f;\n\n'
+         '        if (fPrevColorOF.fBilinearWeightSum > 0 && fCurrColorOF.fBilinearWeightSum > 0)\n'
+         '        {\n'
+         '            ofT = 0.5f;\n'
+         '        }',
+         '        FfxFloat32 ofT = fInterpT;\n\n'
+         '        if (fPrevColorOF.fBilinearWeightSum > 0 && fCurrColorOF.fBilinearWeightSum > 0)\n'
+         '        {\n'
+         '            ofT = fInterpT;\n'
+         '        }'),
+    ),
+}
+
+
 def fg_recipe_hash():
-    """What the frame generation header is made from: its pinned files, passes and options, and the target."""
+    """What the frame generation header is made from: its pinned files, passes, options, patches and target."""
     h = hashlib.sha256()
+    patch_items = (f'{name} {old} -> {new}' for name, edits in FG_PATCHES.items() for old, new in edits)
     for part in (COMMIT, *sorted(f'{p} {s}' for p, s in {**FILES, **FG_FILES}.items()),
-                 *(f'{n} {f}' for n, f in FG_PASSES), *FG_OPTIONS, TARGET, 'bind v1'):
+                 *(f'{n} {f}' for n, f in FG_PASSES), *FG_OPTIONS, *patch_items, TARGET, 'bind v1'):
         h.update(part.encode() + b'\0')
     return h.hexdigest()
+
+
+def make_fg_overrides(sdk, dst):
+    """Writes modified copies of FG_PATCHES headers under dst/frameinterpolation, leaving sdk/ untouched."""
+    fi_src = sdk / GPU / 'frameinterpolation'
+    fi_dst = dst / 'frameinterpolation'
+    fi_dst.mkdir(parents=True, exist_ok=True)
+    for name, edits in FG_PATCHES.items():
+        text = (fi_src / name).read_text(encoding='utf-8').replace('\r\n', '\n')
+        for old, new in edits:
+            hits = text.count(old)
+            if hits != 1:
+                sys.exit(f'ffx_sdk: {name}: expected 1 match for patch snippet, got {hits}')
+            text = text.replace(old, new)
+        (fi_dst / name).write_text(text, encoding='utf-8', newline='\n')
+    return dst
 
 
 def recipe_hash():
@@ -232,13 +343,14 @@ def tool(name):
     return str(GLSL_BIN / f'{name}.exe') if WIN else name
 
 
-def spirv_words(src, sdk, variant, includes=('fsr3upscaler',), options=OPTIONS, bindings=False):
+def spirv_words(src, sdk, variant, includes=('fsr3upscaler',), options=OPTIONS, bindings=False, override_inc=None):
     """The pass compiled and validated, as SPIR-V words; with bindings, also its descriptor bindings (bindings_of)."""
     gpu = sdk / GPU
+    inc_flags = [*(('-I', str(override_inc)) if override_inc else ()), '-I', str(gpu),
+                 *(a for i in includes for a in ('-I', str(gpu / i)))]
     with tempfile.TemporaryDirectory() as tmp:
         spv = Path(tmp) / 'out.spv'
-        cmd = [tool('glslc'), '-O', f'--target-env={TARGET}', '-fshader-stage=compute', '-I', str(gpu),
-               *(a for i in includes for a in ('-I', str(gpu / i))),
+        cmd = [tool('glslc'), '-O', f'--target-env={TARGET}', '-fshader-stage=compute', *inc_flags,
                *(f'-D{o}' for o in (*options, *((variant,) if variant else ()))), '-o', str(spv), str(src)]
         try:
             subprocess.run(cmd, check=True)
@@ -302,15 +414,18 @@ def fg_header(out):
              '// FSR 3.1.4 frame generation (runtime/vk_ffxfg.c): each pass\'s SPIR-V and the descriptor bindings it kept,',
              '// {binding, kind}: 0 sampled image, 1 storage image, 2 uniform buffer, 3 storage buffer, 4 sampler']
     total = 0
-    for name, path in FG_PASSES:
-        words, binds = spirv_words(sdk / FG_DIR / f'{path}.glsl', sdk, None, includes=('frameinterpolation', 'opticalflow',
-                                   'spd'), options=FG_OPTIONS, bindings=True)
-        total += len(words)
-        lines.append(f'static const uint32_t ffxfg_{name}_spv[] = {{')
-        lines += ['    ' + ', '.join(f'0x{w:08x}' for w in words[i:i + 8]) + ',' for i in range(0, len(words), 8)]
-        lines.append('};')
-        lines.append(f'static const uint16_t ffxfg_{name}_bind[][2] = {{' +
-                     ', '.join(f'{{{b}, {k}}}' for b, k in binds) + '};')
+    with tempfile.TemporaryDirectory() as inc_tmp:
+        ov = make_fg_overrides(sdk, Path(inc_tmp))
+        for name, path in FG_PASSES:
+            words, binds = spirv_words(sdk / FG_DIR / f'{path}.glsl', sdk, None,
+                                       includes=('frameinterpolation', 'opticalflow', 'spd'),
+                                       options=FG_OPTIONS, bindings=True, override_inc=ov)
+            total += len(words)
+            lines.append(f'static const uint32_t ffxfg_{name}_spv[] = {{')
+            lines += ['    ' + ', '.join(f'0x{w:08x}' for w in words[i:i + 8]) + ',' for i in range(0, len(words), 8)]
+            lines.append('};')
+            lines.append(f'static const uint16_t ffxfg_{name}_bind[][2] = {{' +
+                         ', '.join(f'{{{b}, {k}}}' for b, k in binds) + '};')
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + '.tmp')
     tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')

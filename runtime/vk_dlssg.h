@@ -63,7 +63,7 @@ void vk_dlssg_release(void);          // vk_dlaa_release, the device idle, befor
 // here (no NVIDIA GPU or driver with it, its library missing, or it failed), 3 waits for a temporal upscaler.
 const char *vk_dlssg_running(void);
 int vk_dlssg_choice_state(void);
-int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 2); 0 none
+int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 4); 0 none
 // The methods for the menu: 1 DLSS, 2 FSR 3. Whether one runs here (offered, not failed), and the one in use (0 none).
 int vk_dlssg_method_offered(int m);
 int vk_dlssg_method_in_use(void);

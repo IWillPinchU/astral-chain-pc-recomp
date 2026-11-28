@@ -1,7 +1,7 @@
 // Frame generation (AC_FRAME_GENERATION = off, auto, 2x, 3x, 4x; astralchain.ini frame_generation, live once what it
 // needs was set up at start): NVIDIA DLSS Frame Generation (NGX's NVSDK_NGX_Feature_FrameGeneration, one to three
-// frames) or AMD FSR 3 frame generation (vk_ffxfg.c, one frame) makes frames between two of the game's, and the
-// present thread shows them between the game's presents (the two methods: below).
+// frames) or AMD FSR 3 frame generation (vk_ffxfg.c, one to three frames) makes frames between two of the game's, and
+// the present thread shows them between the game's presents (the two methods: below).
 //
 // The inputs, per game frame (vk_backend.c present_image, on the replay thread, the frame's images still holding it):
 // - the picture the game presents, with its HUD: its window texture (RGBA8);
@@ -43,11 +43,11 @@
 //
 // Two methods make the frames between (frame_generation_method = auto, dlss, fsr3): NVIDIA DLSS Frame Generation
 // through NGX (vk_dlaa.c vk_ngx_fg_*: one to five frames, RTX 40 or newer), or AMD FSR 3.1.4 frame generation, AMD's
-// optical flow and frame interpolation passes run by our own host (vk_ffxfg.c: one frame, 2x, on any GPU with the
-// subgroup operations and formats it needs). Automatic takes DLSS where NGX offers it and FSR 3 elsewhere; a method that
-// fails turns off for the run, and automatic then goes on with the other. Everything around them is shared: the inputs,
-// the HUD-less picture, the HDR10 encode before them, the pacing, the overlay. FSR 3 makes its own scene change detection
-// (its optical flow), so the scene change hold below is NGX's alone.
+// optical flow and frame interpolation passes run by our own host (vk_ffxfg.c: one to three frames, up to 4x, on any
+// GPU with the subgroup operations and formats it needs). Automatic takes DLSS where NGX offers it and FSR 3
+// elsewhere; a method that fails turns off for the run, and automatic then goes on with the other. Everything around
+// them is shared: the inputs, the HUD-less picture, the HDR10 encode before them, the pacing, the overlay. FSR 3 makes
+// its own scene change detection (its optical flow), so the scene change hold below is NGX's alone.
 //
 // Every change of what frame generation does is logged once (vk_dlssg_begin, log_state): the setting and the method in
 // use, running and at which multiplier, or why not (off, not offered here, a full-screen movie, no temporal upscaler
@@ -72,6 +72,7 @@
 #include "platform/platform.h"
 
 #define MAX_GEN 5   // generated frames per game frame: NGX's MultiFrameCountMax on the RTX 50 series
+_Static_assert(MAX_GEN <= FFXFG_MAX_GEN, "FFXFG_MAX_GEN");
 #define HDR_FMT VK_FORMAT_A2B10G10R10_UNORM_PACK32   // the pictures with an HDR10 swapchain: PQ code values
 #define HINTS 8     // NGX's "do not show" buffers, a ring: one is read back HINTS - 1 sets after it was written, when
                     // its blit (8 in flight at most, gfx_present.c) has long finished
@@ -165,7 +166,7 @@ static int method(void) {
 
 static int max_of(int m) {
     unsigned max = 0;
-    if (m == M_FSR) return 2;   // FSR 3.1.4 makes one frame between two
+    if (m == M_FSR) return 4;   // FSR 3.1.4 generates up to three frames between two (4x)
     if (m != M_DLSS || !vk_ngx_fg_caps(&max) || !max) return 0;
     return max >= MAX_GEN ? MAX_GEN + 1 : (int)max + 1;
 }
@@ -188,7 +189,7 @@ void vk_dlssg_init(void) {
            "%s; %s%s", cfg_value("AC_FRAME_GENERATION"), cfg_value("AC_FRAME_GENERATION_METHOD"),
            dlss ? "up to " : "not offered (an NVIDIA RTX 40 or newer GPU, a recent driver and ",
            dlss ? (dlss == 2 ? "2x" : dlss == 3 ? "3x" : dlss == 4 ? "4x" : dlss == 5 ? "5x" : "6x") : model,
-           dlss ? "" : ")", fsr ? "2x" : "not offered (vk_ffxfg.c logged why)",
+           dlss ? "" : ")", fsr ? "up to 4x" : "not offered (vk_ffxfg.c logged why)",
            m ? "using " : "frame generation off: no method runs here", m ? METHOD_NAME[m] : "");
     if (!m) vk_lowlat_fg_unavailable();
     rt_log("dlssg: it needs a temporal upscaler running (upscaling)");
@@ -602,13 +603,17 @@ static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *
         barrier(cb);
     }
     int reset = f->reset || fresh || !G.prev_shown || f->frame_id != G.last_id + 1;
-    if (G.meth == M_FSR) {   // AMD FSR 3: the optical flow and the interpolation into the one frame between
+    if (G.meth == M_FSR) {   // AMD FSR 3: optical flow once, then interpolation and inpainting for each generated frame
         FfxFgEval e = {.back = G.real.img, .back_view = G.real.view, .hudless = G.hud.img, .hudless_view = G.hud.view,
-                       .out = G.gen[0].img, .out_view = G.gen[0].view, .format = G.fmt, .w = G.w, .h = G.h,
+                       .count = (uint32_t)G.n, .format = G.fmt, .w = G.w, .h = G.h,
                        .depth = f->depth_view, .mv = f->mv_view, .rw = f->rw, .rh = f->rh,
                        .jitter = {f->jitter[0], f->jitter[1]}, .near_z = f->near_z, .far_z = f->far_z,
                        .fov_y = f->fov_y, .dt_ms = (float)G.period_ns / 1e6f, .reset = reset, .frame_id = f->frame_id,
                        .pq = G.hdr, .peak_nits = (float)cfg_double("AC_HDR_PEAK_NITS")};
+        for (int k = 0; k < G.n; k++) {
+            e.out[k] = G.gen[k].img;
+            e.out_view[k] = G.gen[k].view;
+        }
         if (!vk_ffxfg_evaluate(cb, &e)) {
             fail("AMD FSR 3 frame generation");
             return src;
@@ -618,7 +623,7 @@ static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *
         G.evaluated = 1;
         *fmt = G.fmt;
         if (reset) return G.real.img;
-        G.made = 1;
+        G.made = G.n;
         return G.gen[0].img;
     }
     VkBuffer hint = hint_take(cb);

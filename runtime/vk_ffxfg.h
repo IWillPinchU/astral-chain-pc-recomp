@@ -1,14 +1,18 @@
-// AMD FSR 3 frame generation (vk_ffxfg.c): AMD FidelityFX 3.1.4's optical flow and frame interpolation, one frame made
-// between two of the game's, on any GPU the port runs on. vk_dlssg.c picks it as frame generation's method where NVIDIA
-// DLSS Frame Generation is not offered or not wanted (frame_generation_method), and calls vk_ffxfg_evaluate where it
-// would have called NGX: at the start of the first generated frame's blit, on the present thread.
+// AMD FSR 3 frame generation (vk_ffxfg.c): AMD FidelityFX 3.1.4's optical flow and frame interpolation, one or more
+// frames made between two of the game's (2x..4x), on any GPU the port runs on. vk_dlssg.c picks it as frame
+// generation's method where NVIDIA DLSS Frame Generation is not offered or not wanted (frame_generation_method), and
+// calls vk_ffxfg_evaluate where it would have called NGX: at the start of the first generated frame's blit, on the
+// present thread.
 #pragma once
 #include "vk.h"
 
+#define FFXFG_MAX_GEN 5
+
 typedef struct {
-    VkImage back, hudless, out;        // the frame with its HUD, the same without it, the frame made between: w x h
-    VkImageView back_view, hudless_view, out_view;   // sampled (back, hudless); sampled and storage (out)
-    VkFormat format;                   // of all three: the window texture's (RGBA8), or with HDR output A2B10G10R10
+    VkImage back, hudless, out[FFXFG_MAX_GEN];         // with HUD, without HUD, generated frames: w x h
+    VkImageView back_view, hudless_view, out_view[FFXFG_MAX_GEN];   // sampled (back, hudless); sampled and storage (out)
+    uint32_t count;                                    // frames generated between previous and current (1 .. FFXFG_MAX_GEN)
+    VkFormat format;                   // of back, hudless, and out: window texture (RGBA8) or HDR10 (A2B10G10R10)
     uint32_t w, h;
     VkImageView depth, mv;             // the scene depth (depth aspect, 0 near .. 1 far) and the temporal upscaler's
     uint32_t rw, rh;                   // motion vectors (RG16F render pixels, last frame's position minus this one's)
@@ -27,7 +31,7 @@ typedef struct {
 int vk_ffxfg_supported(void);
 int vk_ffxfg_failed(void);   // set-up or a frame failed: FSR 3 frame generation is off for the run
 // Records the optical flow and the interpolation into cb (no render pass open, every image in GENERAL before and
-// after) and writes the frame between into e->out. 0: it failed and is off for the rest of the run (logged).
+// after) and writes the generated frames into e->out[0..count-1]. 0: it failed and is off for the rest of the run (logged).
 int vk_ffxfg_evaluate(VkCommandBuffer cb, const FfxFgEval *e);
 void vk_ffxfg_release(void);    // its images go (deferred); the next evaluation makes them again
 void vk_ffxfg_shutdown(void);   // the device idle: every object goes at once
