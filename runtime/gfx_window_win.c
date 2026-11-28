@@ -285,7 +285,13 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CLOSE:
+        if (is_fullscreen(h)) {
+            input_cursor_suspend(1);
+            toggle_fullscreen(h);
+            input_cursor_suspend(0);
+        }
         gfx_window_closed();
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     }
