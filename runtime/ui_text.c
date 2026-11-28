@@ -299,6 +299,37 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SPK_YOU] = "You",
 
     [UI_MENU_MOTION] = "Motion controls", [UI_MENU_MOTION_DESC] = "Aiming with the controller's gyroscope.",
+    [UI_MENU_MOTION_HORIZ] = "Gyro horizontal axis",
+    [UI_MENU_MOTION_HORIZ_DESC] = "Which rotation turns the aiming camera left and right. Roll matches the Switch game "
+                                  "(turning while holding the controller upright like a handheld). Yaw turns horizontally "
+                                  "when holding a gamepad flat or angled. Combined uses both. Live.",
+    [UI_MENU_MOTION_HORIZ_ROLL] = "Roll (original)",
+    [UI_MENU_MOTION_HORIZ_YAW] = "Yaw",
+    [UI_MENU_MOTION_HORIZ_COMBINED] = "Combined",
+    [UI_MENU_MOTION_SENS_PITCH] = "Gyro pitch sensitivity",
+    [UI_MENU_MOTION_SENS_PITCH_DESC] = "Multiplies vertical up and down gyroscope aiming speed and angle. Changes while "
+                                       "the game runs take effect at once.",
+    [UI_MENU_MOTION_SENS_YAW] = "Gyro yaw sensitivity",
+    [UI_MENU_MOTION_SENS_YAW_DESC] = "Multiplies horizontal left and right gyroscope aiming speed and angle. Changes "
+                                     "while the game runs take effect at once.",
+    [UI_MENU_MOTION_INVERT_PITCH] = "Invert gyro vertical",
+    [UI_MENU_MOTION_INVERT_PITCH_DESC] = "Reverses up and down gyroscope aiming.",
+    [UI_MENU_MOTION_INVERT_YAW] = "Invert gyro horizontal",
+    [UI_MENU_MOTION_INVERT_YAW_DESC] = "Reverses left and right gyroscope aiming.",
+    [UI_MENU_GYRO_CALIBRATION] = "Gyro bias calibration",
+    [UI_MENU_GYRO_CALIBRATION_DESC] = "Subtracts the controller's resting drift, measured with the calibrate row "
+                                      "below. The measured values stay saved when this is off.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrate gyro",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Measures the gyroscope's resting drift and removes it. Put the controller down or "
+                                    "hold it still for two seconds.",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Calibrating...",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrated",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Calibration failed",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Controller moved: hold it still and try again",
+    [UI_MENU_GYRO_AUTO_BIAS] = "Gyro drift learning at rest",
+    [UI_MENU_GYRO_AUTO_BIAS_DESC] = "Learns the drift left in the gyro whenever the controller lies still on a "
+                                    "table, and subtracts it. For an aim that slowly slides even after calibration. A "
+                                    "controller held in the hand is not learned from. Experimental.",
     [UI_MENU_RUMBLE_STRENGTH] = "Vibration strength",
     [UI_MENU_RUMBLE_STRENGTH_DESC] = "How strong the controller vibrates.",
     [UI_MENU_RUMBLE_CURVE] = "Vibration curve",

@@ -40,6 +40,7 @@ static volatile int32_t pad_kind_shown = PAD_KIND_NONE;   // the open gamepad's 
 static SDL_JoystickID sensor_pad;    // the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok;                // ... and it has both sensors, enabled
 static int motion_thread;            // 0 not started, 1 running, -1 off (AC_MOTION=0, no SDL)
+static char calib_pad_name[128];     // the controller the bias belongs to; empty when there is none
 // Co-op (input_players): the number of players the game has, and a second gamepad, opened only while it has two. pad
 // stays the first gamepad (the menu's, the solo controller's, the motion thread's); when it goes away pad2 takes its
 // place. The keyboard and the mouse go to the first player without a gamepad (player_pad).
@@ -403,6 +404,8 @@ static void scan_pads(void) {
     if (pad && SDL_GamepadConnected(pad)) return;
     if (pad) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
+        motion_bias_reset(motion_global());
+        calib_pad_name[0] = 0;
         plat_xchg32(&pad_layout_shown, -1);
         plat_xchg32(&pad_kind_shown, PAD_KIND_NONE);
         for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
@@ -1148,19 +1151,64 @@ void input_motion_axes(const float a[3], const float g[3], double acc[3], double
     gyro[2] = g[1];
 }
 
+// Copy a controller name into cap bytes without splitting a UTF-8 sequence: a name cut mid-character would show as
+// garbage in the menu and be written to astralchain.ini the same way.
+static void copy_name(char *dst, size_t cap, const char *src) {
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+// Under lock: the identity of pad for the saved bias (name + FNV-1a hash of serial if present).
+static void pad_identity(SDL_Gamepad *src, char *dst, size_t cap) {
+    const char *name = SDL_GetGamepadName(src), *serial = SDL_GetGamepadSerial(src);
+    char id[160];
+    if (serial && *serial) {
+        uint32_t h = 2166136261u;   // FNV-1a
+        for (const char *c = serial; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+        snprintf(id, sizeof id, "%s #%08x", name ? name : "", h);
+    } else snprintf(id, sizeof id, "%s", name ? name : "");
+    copy_name(dst, cap, id);
+}
+
+// Under lock: reset bias when the open gamepad changes and load its saved bias from astralchain.ini if present.
+static void pad_bias_select(SDL_Gamepad *src) {
+    char id[128];
+    pad_identity(src, id, sizeof id);
+    motion_bias_reset(motion_global());
+    calib_pad_name[0] = 0;
+    const char *saved = cfg_get("AC_GYRO_BIAS_PAD");
+    if (saved && !strcmp(saved, id)) {
+        motion_bias_load(motion_global());
+        copy_name(calib_pad_name, sizeof calib_pad_name, SDL_GetGamepadName(src));
+        rt_log("input: gyro bias loaded from astralchain.ini for %s", calib_pad_name);
+    }
+}
+
 // Under lock: (re)enable the sensors when the open gamepad changed; 1 if it has both and they are on.
 static int sensors_ready(void) {
     SDL_JoystickID id = SDL_GetGamepadID(pad);
     if (id == sensor_pad) return sensor_ok;
     sensor_pad = id;
+    pad_bias_select(pad);
     // Nothing drains the SDL event queue: no event per sample (the data still updates, SDL_SendJoystickSensor)
     SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, false);
-    sensor_ok =SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
+    sensor_ok = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
                 SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) &&
                 SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
-    if (sensor_ok) rt_log("input: motion sensors on (gyro %.0f Hz, accelerometer %.0f Hz)",
-                          (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_GYRO),
-                          (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_ACCEL));
+    if (sensor_ok) {
+        rt_log("input: motion sensors on (gyro %.0f Hz, accelerometer %.0f Hz)",
+               (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_GYRO),
+               (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_ACCEL));
+        motion_restart(motion_global());
+    } else if (SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL))
+        rt_log("input: \"%s\" has a gyro and an accelerometer but SDL could not turn them on (%s): the six-axis sensor "
+               "reads a controller at rest", SDL_GetGamepadName(pad), SDL_GetError());
     else rt_log("input: \"%s\" has no gyro and accelerometer: the six-axis sensor reads a controller at rest",
                 SDL_GetGamepadName(pad));
     return sensor_ok;
@@ -1200,16 +1248,53 @@ static void motion_main(void *arg) {
     }
 }
 
+// Under lock: the sensor thread, once; -1 when SDL is not running.
+static void motion_thread_start(void) {
+    if (!state) start();
+    if (motion_thread) return;
+    if (!input_motion_enabled()) rt_log("input: motion off (AC_MOTION=0); it can be turned on while the game runs");
+    if (state != 1) motion_thread = -1;
+    else {
+        if (!plat_thread_spawn(motion_main, NULL, "motion", 0)) rt_fatal("input: cannot start the motion thread");
+        motion_thread = 1;
+    }
+}
+
 void input_motion_start(void) {
     plat_mutex_lock(&lock);
-    if (!state) start();
-    if (!motion_thread) {
-        if (!input_motion_enabled()) rt_log("input: motion off (AC_MOTION=0); it can be turned on while the game runs");
-        if (state != 1) motion_thread = -1;
-        else {
-            if (!plat_thread_spawn(motion_main, NULL, "motion", 0)) rt_fatal("input: cannot start the motion thread");
-            motion_thread = 1;
-        }
+    motion_thread_start();
+    plat_mutex_unlock(&lock);
+}
+
+void input_motion_calibrate(void) {
+    plat_mutex_lock(&lock);
+    // The menu can run before the game starts the six-axis sensor (the title screen): the thread starts here then.
+    if (input_gyro_calibration_enabled() && input_motion_enabled()) motion_thread_start();
+    const char *why = NULL;
+    if (!input_gyro_calibration_enabled()) why = "gyro_calibration is off";
+    else if (!input_motion_enabled()) why = "motion is off (AC_MOTION=0)";
+    else if (motion_thread != 1) why = "no SDL gamepad support";
+    else if (!pad || !SDL_GamepadConnected(pad)) why = "no gamepad";
+    // sensors_ready here, not at the sensor thread's next look at a new pad: that look selects the pad's bias
+    // and would cancel the attempt that starts below.
+    else if (!sensors_ready()) why = "the gamepad has no gyro and accelerometer";
+    if (why) rt_log("input: calibrate gyro ignored: %s", why);
+    else {
+        char id[128];
+        pad_identity(pad, id, sizeof id);
+        copy_name(calib_pad_name, sizeof calib_pad_name, SDL_GetGamepadName(pad));
+        motion_calibrate_start(motion_global(), id, kern_now_ns());
+        rt_log("input: gyro calibration started on %s", calib_pad_name);
     }
     plat_mutex_unlock(&lock);
+}
+
+int input_gyro_calibration_enabled(void) { return motion_calibration_enabled(); }
+
+int input_motion_calib_state(char *pad_out, size_t cap) {
+    plat_mutex_lock(&lock);
+    int st = motion_thread == 1 ? motion_calib_poll(motion_global(), kern_now_ns()) : MOTION_CALIB_NONE;
+    if (pad_out && cap) snprintf(pad_out, cap, "%s", calib_pad_name);
+    plat_mutex_unlock(&lock);
+    return st;
 }

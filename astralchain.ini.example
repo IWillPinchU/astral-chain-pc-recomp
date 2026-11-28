@@ -373,8 +373,18 @@
 # audio_bass = 0
 
 [input]
-# Gamepad motion controls (0 = off) and vibration (0 = off).
+# Gamepad motion controls (0 = off), horizontal axis (roll = Switch original, yaw, or combined), motion sensitivity
+# (0.1 to 5; motion_sens sets both, or set pitch / yaw separately), axis invert (0 or 1), and vibration (0 = off).
 # motion = 1
+# motion_horiz = roll
+# motion_sens = 1
+# motion_sens_pitch =
+# motion_sens_yaw =
+# motion_invert_pitch = 0
+# motion_invert_yaw = 0
+# Subtract the controller's calibrated gyro bias (1 = on, 0 = off) and learn resting drift (1 = on, experimental).
+# gyro_calibration = 1
+# gyro_auto_bias = 0
 # rumble = 1
 # Rumble strength in percent (0 to 300; 0 = off) and the exponent on the amplitude (0.2 to 1.5; lower = weak pulses
 # stronger, 1 = linear). rumble_triggers = 1 also drives the impulse triggers of an Xbox pad.
