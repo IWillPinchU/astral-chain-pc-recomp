@@ -246,6 +246,8 @@ typedef struct {
 // other files are built against.
 static VkQueue g_oob_queue;
 VkQueue vk_oob_present_queue(void) { return g_oob_queue; }
+static VkQueue g_present_queue;
+VkQueue vk_present_queue(void) { return g_present_queue; }
 // The device has NVIDIA Reflex's extensions, enabled or not (vk_lowlat.c: frame generation switched on later waits for
 // the restart that brings Reflex only where Reflex could come)
 static int g_reflex_possible;
@@ -415,19 +417,25 @@ static int create_device(void) {
 
     // Frame generation with NVIDIA Reflex (vk_dlssg.c, vk_lowlat.c): a second queue of the graphics family, which
     // presents the generated frames as an out-of-band queue, so Reflex's latency tracking sees the game's frames only.
-    // Only with both set at start, on a family with a second queue.
-    float prio[2] = {1.0f, 1.0f};
-    uint32_t ngfx = 1;
-    if (vk_dlssg_set_at_start() && g_vk.has_nv_low_latency2) {
+    // A dedicated in-band present queue (without 3D submits) keeps real frames from serialising behind Frame N+1's
+    // 3D draws on gfx_queue.
+    float prio[3] = {1.0f, 1.0f, 1.0f};
+    uint32_t max_q = 1;
+    {
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, NULL);
         VkQueueFamilyProperties *qf = nf ? calloc(nf, sizeof *qf) : NULL;
         if (qf) {
             vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, qf);
-            if (g_vk.gfx_family < nf && qf[g_vk.gfx_family].queueCount >= 2) ngfx = 2;
+            if (g_vk.gfx_family < nf && qf[g_vk.gfx_family].queueCount >= 1) max_q = qf[g_vk.gfx_family].queueCount;
             free(qf);
         }
     }
+    int want_oob = vk_dlssg_set_at_start() && g_vk.has_nv_low_latency2;
+    int oob_idx = -1, pres_idx = -1;
+    uint32_t ngfx = 1;
+    if (want_oob && max_q >= ngfx + 1) oob_idx = (int)ngfx++;
+    if (max_q >= ngfx + 1) pres_idx = (int)ngfx++;
     VkDeviceQueueCreateInfo qi[2] = {
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = ngfx,
          .pQueuePriorities = prio}};
@@ -444,7 +452,12 @@ static int create_device(void) {
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     g_oob_queue = VK_NULL_HANDLE;
-    if (ngfx == 2) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &g_oob_queue);
+    g_present_queue = VK_NULL_HANDLE;
+    if (oob_idx >= 0) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, (uint32_t)oob_idx, &g_oob_queue);
+    if (pres_idx >= 0) {
+        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, (uint32_t)pres_idx, &g_present_queue);
+        rt_log("vk: dedicated in-band present queue on graphics family %u (queue %d)", g_vk.gfx_family, pres_idx);
+    }
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
 
@@ -481,6 +494,7 @@ static long g_errors_total;     // outlives the device so the probe can print it
 static void destroy_all(void) {
     gfx_window_release_vk();
     g_oob_queue = VK_NULL_HANDLE;
+    g_present_queue = VK_NULL_HANDLE;
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();

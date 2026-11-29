@@ -663,22 +663,28 @@ NVN_API(nvnWindowSetCrop) {
 // 2nd or 3rd tick would only add latency and 50 ms frames.
 #define VSYNC_HZ 60ull
 static uint64_t present_period(const win_t *o) {
-    if (frame_step_realtime()) return frame_step_cap_ns();
-    uint64_t ticks = o->interval > 0 ? (uint64_t)o->interval : 1ull;
-    // the 60 fps patch drops the game's own wait (frame_rate.c); a held cutscene far behind is let go to catch up
-    if (frame_step_cutscene() && !frame_step_rush() && ticks < 2) ticks = 2;
-    return ticks * 1000000000ull / VSYNC_HZ;
+    uint64_t base;
+    if (frame_step_realtime()) {
+        base = frame_step_cap_ns();
+    } else {
+        uint64_t ticks = o->interval > 0 ? (uint64_t)o->interval : 1ull;
+        // the 60 fps patch drops the game's own wait (frame_rate.c); a held cutscene far behind is let go to catch up
+        if (frame_step_cutscene() && !frame_step_rush() && ticks < 2) ticks = 2;
+        base = ticks * 1000000000ull / VSYNC_HZ;
+    }
+    uint64_t fg_ns = gfx_fg_fifo_period_ns(base, frame_step_in_cutscene());
+    return fg_ns > base ? fg_ns : base;
 }
 
 // MacNativeGames nvn_pace.h: the present slot is the previous slot plus one period. Early: wait for the slot. Late by
-// less than a period: present at once and keep the phase. Behind by a period or more: restart from now, no catch-up
-// burst. Returns the ns to wait.
+// less than a period: present at once and keep the phase (returning the grid slot so downstream FG pacing and
+// frame-period tracking do not inherit per-frame Reflex wakeup jitter). Behind by a period or more: restart from now,
+// no catch-up burst. Returns the frame's display slot.
 static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
-    if (!period || !*target) { *target = now; return 0; }
+    if (!period || !*target) return *target = now;
     uint64_t next = *target + period;
-    if (now <= next) { *target = next; return next - now; }
-    *target = now - next < period ? next : now;
-    return 0;
+    if (now <= next) return *target = next;
+    return *target = now - next < period ? next : now;
 }
 
 static void sleep_until(uint64_t deadline) {
@@ -750,7 +756,7 @@ NVN_API(nvnQueuePresentTexture) {
     o->presents++;
     const tex_t *t = (const tex_t *)o->tex[idx];
     uint64_t period = present_period(o), now = kern_now_ns();
-    uint64_t slot = now + pace(&o->pace, now, period);
+    uint64_t slot = pace(&o->pace, now, period);
     lowlat_present(idx, slot, period);   // vk_lowlat.c: the frame of this image ends; the back end's present carries it
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;

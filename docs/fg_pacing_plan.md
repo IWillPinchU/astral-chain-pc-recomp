@@ -8,7 +8,8 @@ Detailed design tracker for three independent fixes covering off-grid simulation
 | :--- | :--- | :--- | :--- |
 | **Fix 1** | Off-grid frame-time stepping (`frame_paced_ms`) | `runtime/frame_rate.c` | **Committed** |
 | **Fix 2** | Per-blit FSR 3 subframe recording + GPU-anchored pacing | `runtime/vk_ffxfg.h`, `runtime/vk_ffxfg.c`, `runtime/vk_dlssg.h`, `runtime/vk_dlssg.c`, `runtime/vk.h`, `runtime/vk_sync.c`, `runtime/gfx_present.c`, `runtime/vk_backend.c` | **Committed** |
-| **Fix 3** | Reflex VRR refresh-cap adjustment under `FIFO` | `runtime/nvn_api_obj.c`, `runtime/frame_rate.c`, `runtime/vk_lowlat.c`, `runtime/vk_dlssg.c` | Planned |
+| **Fix 3** | Reflex VRR refresh-cap adjustment under `FIFO` + `auto` hysteresis + trace-proven pacing & queue fixes | `runtime/host.h`, `runtime/gfx.h`, `runtime/frame_rate.c`, `runtime/nvn_api_obj.c`, `runtime/vk_dlssg.h`, `runtime/vk_dlssg.c`, `runtime/vk_backend.c`, `runtime/vk.h`, `runtime/vk_device.c`, `runtime/gfx_present.c` | **Committed** |
+| **Branch Test (Planned)** | Closed-loop FG pacer thread + `VK_KHR_present_wait` (separate branch `fg-pacer-thread`) | `runtime/vk_device.c`, `runtime/vk_lowlat.c`, `runtime/gfx_present.c`, `runtime/vk_backend.c` | **Planned (separate branch)** |
 
 ---
 
@@ -110,14 +111,46 @@ Adopt the NVIDIA Reflex + V-Sync / DLSS Enabler VRR target formula cleanly at th
 1. **Effective VRR target frequency:**
    $$H_{\text{eff}} = H - \frac{H^2}{3600}$$
    Examples: `120 Hz → 116.0 Hz`, `144 Hz → 138.2 Hz`, `165 Hz → 157.4 Hz`, `180 Hz → 171.0 Hz`, `240 Hz → 224.0 Hz`.
-2. **Scoped activation (`nvn_api_obj.c` + `frame_rate.c`):**
-   - Only applies when **`vk_present == fifo`**, **FG is active**, an **explicit multiplier `M ∈ {2, 3, 4}`** is chosen (not `auto`), **gameplay is not in a cutscene (`!in_cutscene`)**, and `H > 0`.
-   - `auto` keeps native `60 fps` base and fixes `vk_dlssg.c` clamping cleanly (`M * fps <= H_eff` with hysteresis) so `auto` never overflows `FIFO`.
-   - Explicit `M` computes `fg_period_ns = max(native_cap_ns, (uint64_t)(1e9 * M / H_eff + 0.5))`, clamped so base FPS never drops below **30 fps** (protecting gameplay feel on 60 Hz panels; if `H_eff / M < 30`, fall back cleanly to `vk_dlssg.c`'s strict `FIFO` clamp).
-   - `present_period()` returns this `fg_period_ns`; `nvn_api_obj.c` passes it straight to `lowlat_present(..., period)` so **NVIDIA Reflex (`minimumIntervalUs`), Anti-Lag 2, built-in sleep, `frame_period()` in `vk_backend.c`, and Fix 1's `frame_paced_ms`** all stay 100% synchronized automatically.
-3. **Cutscene safety (`in_cutscene`):**
-   - `present_period()` keeps cutscenes at their native 60 / 30 Hz timing so cutscene audio sync is never disturbed, while `vk_dlssg.c` clamps `M` to fit `H_eff` during cutscenes without `FIFO` overflow.
+2. **Scoped activation (`nvn_api_obj.c` + `frame_rate.c` + `vk_dlssg.c` + `vk_backend.c`):**
+   - Only applies when **`vk_present == fifo`**, **FG is active**, **gameplay is not in a cutscene (`!frame_step_in_cutscene()`)**, and `H > 0`.
+   - **`auto` multiplier (all present modes):** Uses `hz / frame_step_limit_hz()` with hysteresis (`+0.03` up, `+0.10` down) so `165.003 / 60 = 2.75` stays rock-solid **`2x`** across all present modes while `119.88 / 60 = 1.998` selects `2x`.
+   - **VRR cap period:** Computes `fg_period_ns = max(base_ns, (uint64_t)(1e9 * M / H_eff + 0.5))`, clamped so base FPS never drops below **30 fps** (28 fps under 30 fps limit; if `H_eff / M` would drop below the floor, `vk_dlssg.c` falls back to its hysteresis-clamped `FIFO` fit).
+   - `present_period()` returns this period; `nvn_api_obj.c` passes it straight to `lowlat_present(..., period)` so **NVIDIA Reflex (`minimumIntervalUs`), Anti-Lag 2 (`maxFPS`), built-in sleep, `frame_period()` in `vk_backend.c` (snapping cleanly on cap changes), and Fix 1's `frame_paced_ms`** all stay 100% synchronized without modifying `vk_lowlat.c`.
+3. **Cutscene safety (`frame_step_in_cutscene`):**
+   - `present_period()` keeps cutscenes and full-screen movies at their native 60 / 30 Hz timing so A/V sync is never disturbed, while `vk_dlssg.c` clamps `M` to fit `FIFO` cleanly during cutscenes without overflowing the swapchain.
+4. **Trace-proven open-loop pacing & queue refinements implemented alongside Fix 3:**
+   - **`nvn_api_obj.c` (`pace()`):** Returns `*target` directly instead of `0` on `< 1 period` lateness so `j.at` and `o->avail[idx]` do not inherit per-frame Reflex wakeup jitter.
+   - **`runtime/vk_backend.c` (`frame_period()`):** Uses an unbiased 16-frame telescoping average `(at - ring[oldest]) / (count - 1)` instead of an asymmetric `[0.6x, 1.6x]` IIR, eliminating `mailbox 3x` period inflation (`28.9–32.5 ms` → `~18.15 ms`).
+   - **`runtime/vk_backend.c` (`present_main()`):** Uses a non-feedback 24-frame `fg_phase` sliding window (`max_phase = 2 * period - 1 ms`) guarded by `FG_UNSTEADY_WIN` (`20` frames) and a `period`-wide GPU wait bound (`0` `gpu_ok` timeouts in `fifo`).
+   - **`runtime/vk.h`, `runtime/vk_device.c`, `runtime/gfx_present.c` (`vk_present_queue()`):** Dedicated in-band present queue (Queue 2 on graphics family 0) separates `real` presents from Frame `N + 1`'s 3D draws on `gfx_queue` (Queue 0), matching `gen[0..n-1]`'s empty `g_oob_queue` (Queue 1).
 
 ### Verification
 - Probes + live `fifo` + G-Sync run on 165 Hz across `2x` (`60 → 120 Hz`), `3x` (`52.5 → 157.4 Hz`), `4x` (`39.4 → 157.4 Hz`), and `auto` (`60 → 120 Hz`).
 - Confirm monitor OSD holds flat `~120 Hz` / `~157 Hz`, zero `2x ↔ 3x` log spam, zero `1000 ms` acquire stalls, and smooth simulation/audio in both gameplay and cutscenes.
+
+---
+
+## Separate-Branch Architecture Test — Closed-Loop FG Pacer Thread (`fg-pacer-thread`)
+
+### Why Test a Separate Branch Instead of More `present_main` Heuristics
+Measured `AC_TRACE=present,latency` logs show that the open-loop CPU submission path on `custom-motion` is already near its practical ceiling:
+- **CPU `vkQueuePresentKHR()` cadence is locked:** `mailbox 2x` lands `1,198 / 1,235` frames (`97.0%`) within `8.33 ms ± 0.35 ms`, `fifo 3x` lands `512 / 524` (`97.7%`) at `6.35 ms ± 0.35 ms`, `fifo 4x` lands `236 / 237` (`99.6%`) at `6.35 ms ± 0.35 ms`, and `gpu_ok` failures dropped to `0` (`immediate` `2x/3x/4x` also locked once `max_phase = 2 * period - 1 ms` was applied).
+- **Queue 2 runtime run (`16:20` log):** Confirmed `vk: dedicated in-band present queue on graphics family 0 (queue 2)` alongside `g_oob_queue`, zero `vkAcquireNextImageKHR` timeouts, zero replay waits over frames `1800–3600`, and normal FSR 3 GPU times (`2.37 ms` at `2x`, `3.46 ms` at `3x`, `5.41 ms` at `4x`).
+
+Continuing to tune `present_main` heuristics gives diminishing returns because a single open-loop CPU thread has **zero visibility into actual hardware scanout completion** after `vkQueuePresentKHR()` returns, and couples recording, GPU synchronization, Reflex sleep feedback, and flip timing on one thread.
+
+### Stage 0 — Hardware Scanout Instrumentation + OOB Marker Audit (Before Thread Split)
+1. Enable `VK_KHR_present_wait` (pairing directly with already-enabled `VK_KHR_present_id`) and log actual hardware present-completion intervals under `AC_TRACE=present` to pinpoint whether remaining G-Sync OSD wobble comes from:
+   - CPU-to-`vkQueuePresentKHR()` scheduling jitter,
+   - Per-frame GPU semaphore completion (`g_render_done`), or
+   - NVIDIA's Vulkan-on-DXGI / Reflex `OUT_OF_BAND` queue interleaving.
+2. Audit `vk_lowlat.c` Reflex markers (`VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV` / `END_NV` on OOB presents vs `PRESENT_START_NV` / `END_NV`) and test an A/B toggle comparing `oob` vs single-queue presentation under G-Sync.
+
+### Stage 1 — Decoupled Producer / Consumer Pacer Thread (`FfxFrameInterpolationSwapchain` Model)
+Replace open-loop sleeps in `present_main` with the Vulkan equivalent of AMD's `FfxFrameInterpolationSwapchain` design:
+- **Producer (`present_main`):** Evaluates FSR 3, blits all subframes (`gen[0..n-1]`, `real`) into a bounded swapchain ring, and moves immediately to the next frame without sleeping on flip cadence.
+- **Consumer (dedicated FG pacer thread):** Pulls completed swapchain images from the ring, waits on GPU readiness plus closed-loop `VK_KHR_present_wait` hardware scanout completion, and issues `vkQueuePresentKHR()` on strict uniform intervals—eliminating `fg_phase` and `FG_UNSTEADY_WIN` heuristics.
+
+### Decision Criteria
+- Keep `custom-motion` Fix 1–3 as the stable baseline (off-grid stepping, per-blit FSR 3 recording, GPU wait, and `FIFO` VRR capping remain necessary regardless of pacer architecture).
+- Merge `fg-pacer-thread` only if Stage 0/1 measurably tightens hardware `VK_KHR_present_wait` completion intervals and monitor G-Sync OSD stability across `fifo`, `mailbox`, and `immediate` without regressing input latency or cutscene A/V sync.

@@ -22,6 +22,9 @@ uint64_t gfx_vsync_ticks(void);                            // ticks since start
 uint64_t gfx_vsync_time_ns(uint64_t tick);                 // kern_now_ns() time of a tick (pacing)
 double gfx_window_refresh_hz(void);                        // refresh rate of the window's monitor; 0 unknown
 const char *gfx_window_present_mode(void);                 // the swapchain's: "fifo", "mailbox", "immediate"; "" before one
+// Under FIFO with frame generation active (outside cutscenes), returns the VRR-safe base frame period in ns
+// (M / (H - H^2 / 3600)) when slower than base_ns and >= the base FPS floor; else 0.
+uint64_t gfx_fg_fifo_period_ns(uint64_t base_ns, int in_cutscene);
 int gfx_window_focused(void);
 // Low latency (vk_lowlat.c, AC_LOW_LATENCY): the NVN front end and the input service mark a frame's stages. Each
 // returns at once with the setting off and AC_TRACE=latency unset.

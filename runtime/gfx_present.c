@@ -318,11 +318,12 @@ static void flip_one_locked(void) {
                            .pNext = vk_lowlat_flip_begin(s.lid, &pid_info, &pid),   // Reflex: the frame's present ID
                            .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[s.idx], .swapchainCount = 1,
                            .pSwapchains = &g_sc, .pImageIndices = &s.idx};
-    // frame generation's frames from the out-of-band queue (vk_device.c), which only this thread uses, under g_pl
-    VkQueue oob = s.oob ? vk_oob_present_queue() : VK_NULL_HANDLE;
-    if (!oob) vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(oob ? oob : vk_ctx()->gfx_queue, &pi);
-    if (!oob) vk_queue_unlock();
+    // Generated frames go on the out-of-band queue; real frames go on the dedicated in-band present queue when
+    // available so vkQueuePresentKHR does not wait in WDDM/GPU FIFO order behind Frame N+1's 3D draws on gfx_queue.
+    VkQueue pq = s.oob ? vk_oob_present_queue() : vk_present_queue();
+    if (!pq) vk_queue_lock();
+    VkResult r = vkQueuePresentKHR(pq ? pq : vk_ctx()->gfx_queue, &pi);
+    if (!pq) vk_queue_unlock();
     vk_lowlat_flip_end(s.lid, pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);

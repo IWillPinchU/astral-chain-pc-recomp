@@ -357,6 +357,7 @@ int frame_step_rush(void);                                 // a held cutscene fa
 int frame_test_frozen(void);                               // AC_TEST_FREEZE: the audio output stands still now; any thread
 int frame_step_cutscene(void);                             // 1 while a cutscene holds presents to 30 under the 60 fps
                                                            // patch (frame_rate.c cutscene_rate); any thread
+int frame_step_in_cutscene(void);                          // 1 during any cutscene (30 or 60 fps) or full-screen movie
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (AC_FPS, live: 60 fps patch on or off)
 uint64_t frame_step_ticks(void);                           // game time since the first present in 60 Hz ticks (input scripts)

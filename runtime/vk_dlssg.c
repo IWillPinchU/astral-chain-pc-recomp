@@ -106,6 +106,7 @@ static struct {
     int eval_fails, create_fails;   // in a row (EVAL_FAILS_OFF, CREATE_FAILS_OFF)
     int drop_feat;            // a set was refused: the feature is remade at the next job, once its blit is done
     int capped;               // the multiplier last capped to under FIFO (logged on a change), 0 none
+    int auto_m, fit_m;        // hysteresis state for auto multiplier and FIFO fit clamp
     int meth;                 // this job's method (M_*)
     int img_meth;             // the method the images and the feature were made for
     int state, state_n, state_meth;   // what frame generation did at the last job (log_state), for logging a change
@@ -120,6 +121,10 @@ static struct {
     volatile int32_t failed[3];   // per method: off for the run (image creation, the method failing again and again)
     volatile int32_t shown;   // the multiplier last shown, 0 none
     uint64_t shown_ns;        // when (plat_now_ns)
+    volatile int32_t fifo_want_m;   // requested FG multiplier (2..max) while active, 0 when off/paused
+    uint64_t fifo_period_ns;        // active FIFO VRR base period in ns (0 when inactive)
+    int fifo_cap_logged_m;          // game thread: last VRR cap logged
+    uint64_t fifo_cap_logged_ns;
 } G = {.fmt_ok = -1};
 
 // The settings, read on every draw of the scene pass and every blit, so kept with the settings' version (cfg_version)
@@ -717,41 +722,85 @@ void vk_dlssg_prepare_subframe(int k) {
     }
 }
 
+// Reflex / VRR effective ceiling: H_eff = H - H^2 / 3600 (120 -> 116.0, 144 -> 138.2, 165 -> 157.4, 240 -> 224.0 Hz).
+static double vrr_eff_hz(double hz) {
+    if (hz <= 0.0) return 0.0;
+    double eff = hz - (hz * hz) / 3600.0;
+    return eff > hz * 0.5 ? eff : hz * 0.5;
+}
+
+// Largest multiplier m >= 1 fitting in slots, with hysteresis (up at k - 0.03, down at k - 0.10) so fractional
+// rates (119.88/60 = 1.998 -> 2x) hold steady while 165/60 = 2.75 never chatters up to 3x.
+static int fit_with_hysteresis(double slots, int prev) {
+    int up = (int)(slots + 0.03);
+    if (up < 1) up = 1;
+    if (prev < 1) return up;
+    if (up > prev) return up;
+    int down = (int)(slots + 0.10);
+    if (down < 1) down = 1;
+    return down < prev ? down : prev;
+}
+
+// Whether the FIFO VRR cap can pace gameplay for multiplier m without dropping below the base FPS floor.
+static int fifo_vrr_can_cap(int m, double hz, double limit_hz) {
+    if (m < 2 || hz <= 0.0) return 0;
+    double floor_fps = (limit_hz > 0.0 && limit_hz < 40.0) ? 28.0 : 30.0;
+    return vrr_eff_hz(hz) / (double)m >= floor_fps;
+}
+
 int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, uint32_t h, uint64_t period_ns) {
     G.armed = 0, G.made = 0, G.evaluated = 0, G.sub_k = 0;
     G.meth = f->on ? method() : M_NONE;
     int s = G.meth ? setting() : 0;
     int max = s ? max_of(G.meth) : 0, hdr = vk_hdr_active();
     if (!s || !max || !format_ok(fmt, hdr)) {
-        G.prev_shown = 0;
+        G.prev_shown = 0, G.auto_m = 0, G.fit_m = 0, G.capped = 0;
+        plat_xchg32(&G.fifo_want_m, 0);
         vk_present_pre_record(NULL);
         log_state(!f->on ? f->why : !s ? FG_WHY_OFF : !max ? FG_WHY_NO_METHOD : FG_WHY_FORMAT, 0, 0, "");
         return 0;
     }
     int m = s;
-    double hz = gfx_window_refresh_hz(), slots = hz > 0 ? hz * (double)period_ns / 1e9 : 0.0;
-    if (s == 1) {   // auto: as many frames as the display shows in a game frame
-        m = slots > 0 ? (int)(slots + 0.25) : 2;
-    } else if (slots > 0 && !strcmp(gfx_window_present_mode(), "fifo") && (int)(slots + 0.25) < m) {
-        // FIFO shows one picture per refresh: more than fit in a game frame would queue up behind it, each game frame
-        // shown later than the last. As many as fit (at least 2x, the game frame and one between)
-        int fit = (int)(slots + 0.25);
-        m = fit < 2 ? 2 : fit;
-        if (G.capped != m)
-            rt_log("dlssg: %dx is more than the display shows at this frame rate under V-Sync (%.0f Hz, %.1f fps): %dx",
-                   s, hz, 1e9 / (double)period_ns, m);
-        G.capped = m;
+    double hz = gfx_window_refresh_hz(), limit_hz = frame_step_limit_hz();
+    double slots = hz > 0.0 ? hz * (double)period_ns / 1e9 : 0.0;
+    int fifo = !strcmp(gfx_window_present_mode(), "fifo");
+    if (s == 1) {   // auto: largest multiplier cleanly inside refresh at the configured frame rate
+        double auto_slots = hz > 0.0 ? (limit_hz > 0.0 ? hz / limit_hz : slots) : 0.0;
+        m = auto_slots > 0.0 ? fit_with_hysteresis(auto_slots, G.auto_m) : 2;
+        G.auto_m = m;
     } else {
-        G.capped = 0;
+        G.auto_m = 0;
     }
     if (m > max) m = max;
     if (m < 2) {
-        G.prev_shown = 0;
+        G.prev_shown = 0, G.fit_m = 0, G.capped = 0;
+        plat_xchg32(&G.fifo_want_m, 0);
         vk_present_pre_record(NULL);
         char d[96];
         snprintf(d, sizeof d, " (%.0f Hz at %.1f fps)", hz, 1e9 / (double)period_ns);
         log_state(FG_WHY_NO_ROOM, 0, 0, d);
         return 0;
+    }
+    plat_xchg32(&G.fifo_want_m, m);
+    int vrr_managed = fifo && !frame_step_in_cutscene() && fifo_vrr_can_cap(m, hz, limit_hz);
+    if (fifo && slots > 0.0 && !vrr_managed) {
+        // FIFO shows one picture per refresh: during cutscenes or when VRR capping would drop below the base FPS
+        // floor, clamp to the fit multiplier so frames do not queue up behind V-Sync.
+        int fit = fit_with_hysteresis(slots, G.fit_m);
+        G.fit_m = fit;
+        if (fit < m) {
+            int clamped = fit < 2 ? 2 : fit;
+            if (G.capped != clamped)
+                rt_log("dlssg: %dx is more than the display shows at this frame rate under V-Sync (%.0f Hz, %.1f fps): %dx",
+                       m, hz, 1e9 / (double)period_ns, clamped);
+            G.capped = clamped;
+            m = clamped;
+        } else {
+            G.capped = 0;
+        }
+    } else {
+        G.capped = 0;
+        G.fit_m = m;
     }
     log_state(FG_WHY_RUNS, m - 1, G.meth, hdr ? ", HDR10" : "");
     G.period_ns = period_ns;
@@ -783,7 +832,39 @@ int vk_dlssg_encoded(VkImage img) {
     return hit;
 }
 
+uint64_t gfx_fg_fifo_period_ns(uint64_t base_ns, int in_cutscene) {
+    uint64_t out = 0;
+    int m = plat_cas32(&G.fifo_want_m, 0, 0);
+    double hz = (!in_cutscene && m >= 2 && !strcmp(gfx_window_present_mode(), "fifo")) ? gfx_window_refresh_hz() : 0.0;
+    if (hz > 0.0) {
+        double h_eff = vrr_eff_hz(hz);
+        double base_fps = h_eff / (double)m;
+        double floor_fps = base_ns > 25000000ull ? 28.0 : 30.0;
+        if (base_fps >= floor_fps) {
+            uint64_t period_ns = (uint64_t)(1e9 / base_fps + 0.5);
+            if (period_ns > base_ns) {
+                out = period_ns;
+                if (G.fifo_cap_logged_m != m || G.fifo_cap_logged_ns != out) {
+                    G.fifo_cap_logged_m = m;
+                    G.fifo_cap_logged_ns = out;
+                    rt_log("dlssg: V-Sync VRR cap for %dx on %.1f Hz: %.1f fps (%.1f Hz output)",
+                           m, hz, base_fps, h_eff);
+                }
+            }
+        }
+    }
+    if (!out) G.fifo_cap_logged_m = 0, G.fifo_cap_logged_ns = 0;
+    __atomic_store_n(&G.fifo_period_ns, out, __ATOMIC_RELAXED);
+    return out;
+}
+
+uint64_t vk_dlssg_fifo_period_ns(void) {
+    return __atomic_load_n(&G.fifo_period_ns, __ATOMIC_RELAXED);
+}
+
 void vk_dlssg_release(void) {
+    plat_xchg32(&G.fifo_want_m, 0);
+    __atomic_store_n(&G.fifo_period_ns, 0, __ATOMIC_RELAXED);
     free_all(0);
     hints_free();
     capture_free();

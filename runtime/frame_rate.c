@@ -1317,6 +1317,7 @@ double frame_step_limit_hz(void) { return fps_hz; }
 // The community cutscene fix also writes the game's frame-rate selector: 2 (30 fps) in a held cutscene and 1 (60 fps)
 // otherwise at +0xF14 of the object the pointer chain below reaches, each frame, as the cheat engine's code does.
 int frame_step_cutscene(void) { return fps60_on && in_cutscene && !cut60_now; }
+int frame_step_in_cutscene(void) { return in_cutscene || rt_movie_showing(); }
 
 static void cutscene_rate(void) {
     if (!fps60_on) return;
