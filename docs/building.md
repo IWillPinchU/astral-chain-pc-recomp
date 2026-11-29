@@ -365,7 +365,10 @@ exe's own version first, then of the other one. `--probe-xess` runs Intel XeSS o
 saying so, without `libxess.dll` or on a GPU XeSS cannot use); a change to `runtime/vk_dlaa.c` or `runtime/vk_xess.c`
 also wants a scripted run into play with `AC_UPSCALING=xess` (and `AC_UPSCALING_QUALITY=performance` for the
 upscaled path), whose log counts the frames resolved, with the scene and output sizes, and the history resets;
-`AC_ANTI_ALIASING=dlaa|xess|fsr3` in the environment still runs that upscaler in its native mode. A change to
+`AC_ANTI_ALIASING=dlaa|xess|fsr3` in the environment still runs that upscaler in its native mode. A change to the
+present's scaling (`runtime/vk_fsr.c`, `runtime/shaders/downscale.comp`) passes `--probe-window`, which shows a noise
+picture over the window at three crops (enlarged across and reduced down, reduced both ways, reduced across and
+enlarged down) and compares every pixel with the same filter computed on the CPU, within one 8-bit step. A change to
 `recomp/patches-v101.txt`'s `scene` set or to `resolution.c`'s scene sizes wants such a run per mode, in handheld
 (`AC_OPERATION_MODE=handheld`) too.
 A change to the DLCs (`runtime/dlc.c`, `runtime/quest.c`, the sets `quest` and `questmenu`, a file of `dlc/`) passes

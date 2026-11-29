@@ -2,7 +2,11 @@
 // rectangle to its place on the swapchain and RCAS sharpens it, in place of the bilinear vkCmdBlitImage. An image the
 // window's size (output_res = 2560x1440 on a 1440p screen) gets RCAS alone. A larger one (2160p on a 1440p screen) is
 // reduced by an area average (runtime/shaders/downscale.comp) in EASU's place, then sharpened by RCAS: EASU and the
-// bilinear blit read only the texels around each pixel's centre and would throw part of the supersampling away.
+// bilinear blit read only the texels around each pixel's centre and would throw part of the supersampling away. That
+// pass filters each axis on its own, because the wide view (resolution.c) shows the 16:9 picture over a window of
+// another shape: 3840x2160 on a 5120x1440 screen is reduced in height by the area average and enlarged in width with
+// Lanczos 2 (downscale.comp has the comparison; the area average on both axes made the steps of a slanted edge uneven
+// there). --probe-window checks the pass against the same filter computed on the CPU.
 // AC_UPSCALER=fsr|bilinear picks it, AC_SHARPNESS (0..100, 0 = no RCAS pass) sets RCAS; both apply at the next frame.
 // A scene an upscaler (DLSS, XeSS, FSR 3) scaled is sharpened by vk_dlaa.c before the game draws its HUD, with RCAS
 // from here (vk_fsr_rcas), when the window copies the picture 1:1: the present then copies it without RCAS
@@ -38,7 +42,7 @@ static struct {
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
-    VkPipeline easu, rcas, down;   // down: the area downscale
+    VkPipeline easu, rcas, down;   // down: downscale.comp, for a window smaller than the picture on an axis
     VkSampler sampler;
     VkImage img[2];                // EASU output, RCAS output
     VmaAllocation alloc[2];
@@ -209,7 +213,10 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
                   VkImage dst, const int out[4]) {
     int cw = crop[2], ch = crop[3];
     uint32_t dw = (uint32_t)out[2], dh = (uint32_t)out[3];
-    int down = dw < (uint32_t)cw || dh < (uint32_t)ch;   // a smaller window: the area downscale in EASU's place
+    // a window smaller on an axis: downscale.comp in EASU's place, which reduces that axis by an area average and
+    // enlarges the other one, when the window is larger there (mixed), with Lanczos 2
+    int down = dw < (uint32_t)cw || dh < (uint32_t)ch;
+    int mixed = down && (dw > (uint32_t)cw || dh > (uint32_t)ch);
     int same = dw + 2 >= (uint32_t)cw && dw <= (uint32_t)cw + 2 && dh + 2 >= (uint32_t)ch && dh <= (uint32_t)ch + 2;
     int fsr = !strcmp(cfg_value("AC_UPSCALER"), "fsr") && fmt;
     presharp_copied = 0;
@@ -241,6 +248,10 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
         if (same)
             rt_log("vk: FSR sharpens %dx%d in place (RCAS %d), crop %d,%d %dx%d", cw, ch, sharp, crop[0], crop[1],
                    crop[2], crop[3]);
+        else if (mixed)
+            rt_log("vk: %dx%d to %ux%u: the %s reduced by an area average, the %s enlarged with Lanczos 2, then RCAS %d, "
+                   "crop %d,%d %dx%d", cw, ch, dw, dh, dh < (uint32_t)ch ? "height" : "width",
+                   dh < (uint32_t)ch ? "width" : "height", sharp, crop[0], crop[1], crop[2], crop[3]);
         else if (down)
             rt_log("vk: area downscale %dx%d to %ux%u, then RCAS %d, crop %d,%d %dx%d", cw, ch, dw, dh, sharp, crop[0],
                    crop[1], crop[2], crop[3]);

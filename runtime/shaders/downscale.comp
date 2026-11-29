@@ -1,7 +1,22 @@
-// Area downscale of the game's output to the swapchain size (runtime/vk_fsr.c), for a picture larger than the window
-// (output_res above the window's size). Each output pixel covers a rectangle of the source; it takes the average of the
-// texels under it, each weighted by the part of it the rectangle covers, so every rendered texel counts. A bilinear blit
-// reads only the 2x2 texels around the pixel's centre: at 3840 -> 2560 it skips texels and thin edges shimmer.
+// Scale of the game's output to the swapchain size (runtime/vk_fsr.c) when the window is smaller than the picture on
+// at least one axis (output_res above the window's size). Each axis is filtered on its own, since the wide view
+// (resolution.c) stretches a 16:9 picture over a window of another shape: 3840x2160 on a 5120x1440 screen is reduced
+// in height and enlarged in width.
+// - An axis that is reduced, or kept: each output pixel covers a span of the source and takes the average of the
+//   texels under it, each weighted by the part of it the span covers, so every rendered texel counts. A bilinear blit
+//   reads only the 2x2 texels around the pixel's centre: at 3840 -> 2560 it skips texels and thin edges shimmer.
+// - An axis that is enlarged: four texels around the pixel's centre weighted by Lanczos 2 (the polynomial EASU uses for
+//   it), and the result kept between the texels the centre lies between, which takes the kernel's overshoot away. The
+//   area average did this axis too before: at 3840 -> 5120 a pixel is 0.75 texel wide, so two columns of every four
+//   were copies of one texel and two were mixes of two, and an edge's steepest step went from 0.33 to 1.00 with its
+//   place (a slanted edge alternated hard and soft steps, which RCAS then sharpened unevenly). Compared on an
+//   anti-aliased edge and a one-texel line at 120 places against the same shape drawn at the output's size: RMS error
+//   0.0249 with the area average, 0.0245 bilinear, 0.0208 Catmull-Rom (kept between the texels), 0.0194 Lanczos 2
+//   (kept); steepest step 0.33..1.00, 0.38..0.75, 0.42..0.83 and 0.41..0.76. On a game frame (the opening motorway
+//   with the 32:9 camera, 3840x2160 to 5120x1440, then RCAS 80) the mean step between neighbouring columns varied by
+//   2.01 times with the column's place in its group of four with the area average (2.49 after RCAS), and by 1.19
+//   (1.33) with Lanczos 2 kept. Lanczos 2 reads four texels across instead of one or two: on a 5120x1440 window at
+//   most 12 fetches a pixel instead of 6, once a frame.
 // Same bindings and push constants as fsr_easu.comp.
 #version 450
 
@@ -17,22 +32,56 @@ layout(push_constant) uniform Params {
 
 #define MAX_TAPS 8   // texels per axis: ratios up to 7
 
+// Lanczos 2 as FSR 1's EASU approximates it (ffx_fsr1.h FsrEasuTapF), for a distance of at most 2 texels
+float lanczos2(float d) {
+    float d2 = min(d * d, 4.0);
+    float a = 0.4 * d2 - 1.0, b = 0.25 * d2 - 1.0;
+    return (1.5625 * a * a - 0.5625) * b * b;
+}
+
+// One axis of output pixel p: the first texel it reads (lo), how many (the result) and their weights (w); keep: the
+// first and last of those the result is kept between (all of them where the axis is reduced).
+// ratio: source texels per output pixel; org: where the crop starts.
+int taps(float p, float ratio, float org, out int lo, out float w[MAX_TAPS], out ivec2 keep) {
+    if (ratio >= 1.0) {
+        float a = org + p * ratio, b = a + ratio;   // the pixel's span in source texels
+        lo = int(floor(a));
+        int n = min(int(ceil(b)) - lo, MAX_TAPS);
+        for (int i = 0; i < n; i++) w[i] = min(b, float(lo + i + 1)) - max(a, float(lo + i));
+        keep = ivec2(0, n - 1);
+        return n;
+    }
+    float c = org + (p + 0.5) * ratio;   // the pixel's centre; texel i has its own at i + 0.5
+    lo = int(floor(c - 0.5)) - 1;
+    for (int i = 0; i < 4; i++) w[i] = lanczos2(float(lo + i) + 0.5 - c);
+    keep = ivec2(1, 2);
+    return 4;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.out_.x) || p.y >= int(pc.out_.y)) return;
     vec2 ratio = pc.view.xy / pc.out_.xy;
-    vec2 a = pc.out_.zw + vec2(p) * ratio, b = a + ratio;   // the pixel's rectangle in source texels
-    ivec2 lo = ivec2(floor(a)), hi = min(ivec2(ceil(b)), lo + MAX_TAPS);
-    ivec2 last = ivec2(pc.view.zw) - 1;
-    vec3 sum = vec3(0.0);
+    ivec2 lo, kx, ky;
+    float wx[MAX_TAPS], wy[MAX_TAPS];
+    int nx = taps(float(p.x), ratio.x, pc.out_.z, lo.x, wx, kx);
+    int ny = taps(float(p.y), ratio.y, pc.out_.w, lo.y, wy, ky);
+    // an enlarged axis reads a texel or two past the crop at its borders: the border's texel again
+    ivec2 first = ivec2(pc.out_.zw), last = min(first + ivec2(pc.view.xy), ivec2(pc.view.zw)) - 1;
+    bool enlarged = ratio.x < 1.0 || ratio.y < 1.0;
+    vec3 sum = vec3(0.0), least = vec3(1e30), most = vec3(-1e30);
     float total = 0.0;
-    for (int y = lo.y; y < hi.y; y++) {
-        float wy = min(b.y, float(y + 1)) - max(a.y, float(y));
-        for (int x = lo.x; x < hi.x; x++) {
-            float w = wy * (min(b.x, float(x + 1)) - max(a.x, float(x)));
-            sum += w * texelFetch(src, clamp(ivec2(x, y), ivec2(0), last), 0).rgb;
+    for (int y = 0; y < ny; y++) {
+        bool in_y = y >= ky.x && y <= ky.y;
+        for (int x = 0; x < nx; x++) {
+            vec3 t = texelFetch(src, clamp(lo + ivec2(x, y), first, last), 0).rgb;
+            float w = wx[x] * wy[y];
+            sum += w * t;
             total += w;
+            if (enlarged && in_y && x >= kx.x && x <= kx.y) least = min(least, t), most = max(most, t);
         }
     }
-    imageStore(dst, p, vec4(sum / max(total, 1e-6), 1.0));
+    vec3 c = sum / max(total, 1e-6);
+    if (enlarged) c = clamp(c, least, most);
+    imageStore(dst, p, vec4(c, 1.0));
 }

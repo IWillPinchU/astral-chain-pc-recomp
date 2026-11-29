@@ -750,6 +750,24 @@ static void row_fps_limit() {
     opt_choice_list("AC_FPS", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur);
 }
 
+// Experimental frame rates above 60 in gameplay (frame_rate.c, AC_FPS_UNLOCK): off by default, flagged under its value
+// as experimental work in progress, and greyed out at 30 FPS, where the 60 fps patch it runs on is off.
+static void row_fps_unlock() {
+    static const char *const vals[] = {"off", "90", "120", "144", "165", "240", "uncapped"};
+    enum { N = sizeof vals / sizeof *vals };
+    static char nums[N][8];
+    const char *names[N];
+    names[0] = menu_text(UI_MENU_OFF);
+    for (int i = 1; i < N - 1; i++) {
+        snprintf(nums[i], sizeof nums[i], "%s FPS", vals[i]);
+        names[i] = nums[i];
+    }
+    names[N - 1] = menu_text(UI_MENU_FPS_UNLOCK_UNCAPPED);
+    if (cfg_int("AC_FPS") < 60) opt_disable_next(UI_MENU_FPS_UNLOCK_NEEDS_60);
+    opt_choice_list("AC_FPS_UNLOCK", UI_MENU_FPS_UNLOCK, vals, names, N, UI_MENU_FPS_UNLOCK_DESC, -1,
+                    menu_text(UI_MENU_FPS_UNLOCK_WIP));
+}
+
 // The menu's name of a TOTK_VK_PRESENT mode (gfx_window_present_mode); NULL for another.
 static const char *present_name(const char *mode) {
     static const struct { const char *mode; UiTextId name; } names[] = {
@@ -858,6 +876,7 @@ static void tab_screen(float scale) {
 static void tab_game(float scale) {
     opt_begin("##game", scale);
     row_fps_limit();
+    row_fps_unlock();
     row_game_lang();
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("AC_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);

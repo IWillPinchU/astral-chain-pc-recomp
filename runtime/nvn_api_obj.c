@@ -659,7 +659,8 @@ NVN_API(nvnWindowSetCrop) {
 // ---------- Present pacing
 // The vsync thread ticks at a fixed 60 Hz whatever the monitor does, so one game frame lasts `interval` ticks. With
 // the real-time frame step (frame_rate.c) game speed does not depend on the interval, so a frame is shown when it is
-// ready, at most at the frame rate (AC_FPS: 60 or 30 per second): holding it to the
+// ready, at most at the frame rate (AC_FPS: 60 or 30 per second; the experimental AC_FPS_UNLOCK above 60 paces gameplay
+// frames at its own period, frame_rate.c frame_step_gameplay_ns): holding it to the
 // 2nd or 3rd tick would only add latency and 50 ms frames.
 #define VSYNC_HZ 60ull
 static uint64_t present_period(const win_t *o) {
@@ -670,7 +671,9 @@ static uint64_t present_period(const win_t *o) {
         uint64_t ticks = o->interval > 0 ? (uint64_t)o->interval : 1ull;
         // the 60 fps patch drops the game's own wait (frame_rate.c); a held cutscene far behind is let go to catch up
         if (frame_step_cutscene() && !frame_step_rush() && ticks < 2) ticks = 2;
-        base = ticks * 1000000000ull / VSYNC_HZ;
+        // above 60 fps (experimental, frame_rate.c): a gameplay frame at the cap's period instead of a 60 Hz vsync
+        uint64_t g = ticks == 1 ? frame_step_gameplay_ns() : 0;
+        base = g ? g : ticks * 1000000000ull / VSYNC_HZ;
     }
     uint64_t fg_ns = gfx_fg_fifo_period_ns(base, frame_step_in_cutscene());
     return fg_ns > base ? fg_ns : base;

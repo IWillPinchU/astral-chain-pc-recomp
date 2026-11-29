@@ -182,7 +182,7 @@ static void handle(const SDL_Event *e) {
         if (e->key.scancode == SDL_SCANCODE_F12 && !e->key.repeat) gfx_window_f12();
         if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat) {
             set_fullscreen(!is_fullscreen());
-            cfg_set("FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
+            cfg_set("AC_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
             cfg_save();
             note_applied();
         }

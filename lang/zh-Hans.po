@@ -574,6 +574,26 @@ msgctxt "UI_MENU_FPS_60"
 msgid "60 FPS"
 msgstr "60 FPS"
 
+msgctxt "UI_MENU_FPS_UNLOCK"
+msgid "Above 60 FPS (experimental, WIP)"
+msgstr "高于 60 FPS（实验性，开发中）"
+
+msgctxt "UI_MENU_FPS_UNLOCK_DESC"
+msgid "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be skipped). Read live."
+msgstr "实验性功能，仍在开发中。让游戏过程以高于 60 FPS 的帧率运行，最高为所选帧率；过场动画仍为 60。高于 60 FPS 时仍有许多时序错误：界面动画、游戏逻辑、首领攻击模式、NPC 行为和输入时机（无法跳过开场影片）。实时生效。"
+
+msgctxt "UI_MENU_FPS_UNLOCK_UNCAPPED"
+msgid "Uncapped"
+msgstr "不限制"
+
+msgctxt "UI_MENU_FPS_UNLOCK_WIP"
+msgid "experimental, WIP"
+msgstr "实验性，开发中"
+
+msgctxt "UI_MENU_FPS_UNLOCK_NEEDS_60"
+msgid "Needs 60 FPS"
+msgstr "需要 60 FPS"
+
 msgctxt "UI_MENU_REALTIME"
 msgid "Game speed follows the clock"
 msgstr "游戏速度跟随时钟"

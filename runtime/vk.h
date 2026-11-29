@@ -135,8 +135,9 @@ int vk_lowlat_fg_ok(void);            // vk_lowlat.c: Reflex is up and was told 
 void vk_lowlat_fg_unavailable(void);  // vk_lowlat.c: Reflex, on for frame generation alone, goes off again
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 1 = FSR recorded, 2 =
-// the crop is larger than out and was reduced by an area average (+ RCAS), 0 = nothing recorded (the setting says
-// bilinear, or FSR is not available): the caller blits.
+// the crop is larger than out on an axis and went through downscale.comp (+ RCAS: an area average on the axes it
+// reduces, Lanczos 2 on one it enlarges), 0 = nothing recorded (the setting says bilinear, or FSR is not available):
+// the caller blits.
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, const int out[4]);
 // RCAS alone, from src (sampled) into dst (an RGBA16F storage view), both w x h and in GENERAL, on the replay's command

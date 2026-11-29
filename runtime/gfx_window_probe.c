@@ -1,10 +1,15 @@
 // --probe-window: presents 300 frames of a cycling clear colour through vk_present_image, reads the swapchain image back
 // and compares every pixel, measures the vsync rate, flips the focus state and drives the cursor release with synthetic
-// window events (the window back end's wsys_probe_*, gfx_wsys.h) and resizes the window. Run with AC_VK_VALIDATION=1
+// window events (the window back end's wsys_probe_*, gfx_wsys.h) and resizes the window. Then the present's scaler for a
+// picture larger than the window on an axis (vk_fsr.c, shaders/downscale.comp): a noise picture shown over the whole
+// window and every pixel compared with the same filter computed here (scaler_check). Run with AC_VK_VALIDATION=1
 // to count validation errors.
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
 #include "input.h"
@@ -130,6 +135,178 @@ static int present_and_check(Source *s, int first, int i, int *w_out, int *h_out
     return 0;
 }
 
+// ---- The present's scaler for a picture larger than the window on an axis (vk_fsr.c, shaders/downscale.comp). A noise
+// picture (every texel its own value, so every weight counts) in a GENERAL image is shown over the whole window with
+// RCAS off, and every pixel of the readback is compared with the filter computed here, the shader's arithmetic in C:
+// an axis that is reduced takes the area average of the texels under the pixel, one that is enlarged Lanczos 2 over
+// four texels, kept between the two the pixel's centre lies between. Three crops, each starting off the image's
+// corner (the texels beside the crop must not be read): 3/4 of the window's width and 3/2 of its height (3840x2160 on
+// a 5120x1440 screen: enlarged across, reduced down), 3/2 of both (2160p on a 1440p screen), 3/2 and 3/4. The window
+// has whatever size the desktop gave it, so the ratios are not round numbers; where a pixel's span ends within a
+// rounding error of a texel's edge, the GPU may take one texel more or less than this code, with a weight next to
+// nothing, so the comparison stands.
+#define SCALE_TAPS 8
+
+static float lanczos2(float d) {
+    float d2 = d * d < 4.0f ? d * d : 4.0f;
+    float a = 0.4f * d2 - 1.0f, b = 0.25f * d2 - 1.0f;
+    return (1.5625f * a * a - 0.5625f) * b * b;
+}
+
+static int scale_taps(float p, float ratio, float org, int *lo, float w[SCALE_TAPS], int keep[2]) {
+    if (ratio >= 1.0f) {
+        float a = org + p * ratio, b = a + ratio;
+        *lo = (int)floorf(a);
+        int n = (int)ceilf(b) - *lo;
+        if (n > SCALE_TAPS) n = SCALE_TAPS;
+        for (int i = 0; i < n; i++) {
+            float l = (float)(*lo + i), h = l + 1.0f;
+            w[i] = (b < h ? b : h) - (a > l ? a : l);
+        }
+        keep[0] = 0, keep[1] = n - 1;
+        return n;
+    }
+    float c = org + (p + 0.5f) * ratio;
+    *lo = (int)floorf(c - 0.5f) - 1;
+    for (int i = 0; i < 4; i++) w[i] = lanczos2((float)(*lo + i) + 0.5f - c);
+    keep[0] = 1, keep[1] = 2;
+    return 4;
+}
+
+static uint8_t noise(uint32_t x, uint32_t y, uint32_t ch) {
+    uint32_t v = x * 0x9e3779b1u ^ y * 0x85ebca6bu ^ ch * 0xc2b2ae35u;
+    v ^= v >> 15, v *= 0x2c1b3c6du, v ^= v >> 12, v *= 0x297a2d39u, v ^= v >> 15;
+    return (uint8_t)v;
+}
+
+// One crop of the iw x ih picture tex shown over the w x h window: the largest difference from the filter, in 8-bit
+// steps, or -1 when the present did not come back at the window's size.
+static float scaler_case(VkImage img, const uint8_t *tex, int iw, int ih, const int crop[4], int w, int h) {
+    vk_present_image(img, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM, iw, ih, crop);
+    const uint8_t *px;
+    int pw, ph;
+    VkFormat fmt;
+    if (!vk_present_captured(&px, &pw, &ph, &fmt) || pw != w || ph != h) return -1.0f;
+    int bgra = fmt == VK_FORMAT_B8G8R8A8_UNORM;
+    float rx = (float)crop[2] / (float)w, ry = (float)crop[3] / (float)h, worst = 0;
+    int enlarged = rx < 1.0f || ry < 1.0f;
+    int x1 = crop[0] + crop[2] - 1, y1 = crop[1] + crop[3] - 1;
+    for (int y = 0; y < h; y++) {
+        float wy[SCALE_TAPS];
+        int ly, ky[2], ny = scale_taps((float)y, ry, (float)crop[1], &ly, wy, ky);
+        for (int x = 0; x < w; x++) {
+            float wx[SCALE_TAPS];
+            int lx, kx[2], nx = scale_taps((float)x, rx, (float)crop[0], &lx, wx, kx);
+            float sum[3] = {0, 0, 0}, total = 0, least[3] = {1e30f, 1e30f, 1e30f}, most[3] = {-1e30f, -1e30f, -1e30f};
+            for (int j = 0; j < ny; j++)
+                for (int i = 0; i < nx; i++) {
+                    int tx = lx + i, ty = ly + j;
+                    tx = tx < crop[0] ? crop[0] : tx > x1 ? x1 : tx;
+                    ty = ty < crop[1] ? crop[1] : ty > y1 ? y1 : ty;
+                    const uint8_t *t = tex + ((size_t)ty * (size_t)iw + (size_t)tx) * 4;
+                    float wt = wx[i] * wy[j];
+                    total += wt;
+                    int kept = enlarged && j >= ky[0] && j <= ky[1] && i >= kx[0] && i <= kx[1];
+                    for (int k = 0; k < 3; k++) {
+                        float v = (float)t[k] / 255.0f;
+                        sum[k] += wt * v;
+                        if (kept && v < least[k]) least[k] = v;
+                        if (kept && v > most[k]) most[k] = v;
+                    }
+                }
+            const uint8_t *o = px + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            for (int k = 0; k < 3; k++) {
+                float e = sum[k] / (total > 1e-6f ? total : 1e-6f);
+                if (enlarged) e = e < least[k] ? least[k] : e > most[k] ? most[k] : e;
+                float d = fabsf((float)o[bgra ? 2 - k : k] - e * 255.0f);
+                if (d > worst) worst = d;
+            }
+        }
+    }
+    return worst;
+}
+
+static int scaler_check(Source *s, int w, int h) {
+    VkCtx *c = vk_ctx();
+    cfg_set("AC_UPSCALER", "fsr");
+    cfg_set("AC_SHARPNESS", "0");
+    if (strcmp(cfg_value("AC_UPSCALER"), "fsr") || cfg_int("AC_SHARPNESS")) {
+        printf("probe-window: AC_UPSCALER or AC_SHARPNESS is set in the environment: the scaler check needs fsr and 0\n");
+        return 0;
+    }
+    int iw = w * 3 / 2 + 16, ih = h * 3 / 2 + 16;
+    size_t n = (size_t)iw * (size_t)ih * 4;
+    uint8_t *tex = malloc(n);
+    if (!tex) return 0;
+    for (int y = 0; y < ih; y++)
+        for (int x = 0; x < iw; x++) {
+            uint8_t *t = tex + ((size_t)y * (size_t)iw + (size_t)x) * 4;
+            for (uint32_t k = 0; k < 3; k++) t[k] = noise((uint32_t)x, (uint32_t)y, k);
+            t[3] = 255;
+        }
+    VkImage img = VK_NULL_HANDLE;
+    VmaAllocation ia = NULL, ba = NULL;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {(uint32_t)iw, (uint32_t)ih, 1}, .mipLevels = 1,
+                            .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo iai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo bai = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                            VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    int ok = vmaCreateImage(c->vma, &ii, &iai, &img, &ia, NULL) == VK_SUCCESS &&
+             vmaCreateBuffer(c->vma, &bi, &bai, &buf, &ba, &info) == VK_SUCCESS && info.pMappedData;
+    if (ok) {
+        memcpy(info.pMappedData, tex, n);
+        vmaFlushAllocation(c->vma, ba, 0, VK_WHOLE_SIZE);
+        vkResetCommandBuffer(s->cb, 0);
+        VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(s->cb, &cbi);
+        barrier(s->cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageExtent = {(uint32_t)iw, (uint32_t)ih, 1}};
+        vkCmdCopyBufferToImage(s->cb, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+        barrier(s->cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        vkEndCommandBuffer(s->cb);
+        VkCommandBufferSubmitInfo csi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->cb};
+        VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
+                            .pCommandBufferInfos = &csi};
+        vk_queue_lock();
+        ok = vkQueueSubmit2(c->gfx_queue, 1, &si, s->fence) == VK_SUCCESS;
+        vk_queue_unlock();
+        ok = ok && vkWaitForFences(c->device, 1, &s->fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+        vkResetFences(c->device, 1, &s->fence);
+    }
+    static const struct { int wn, hn; const char *what; } cases[3] = {
+        {3, 6, "enlarged across, reduced down"}, {6, 6, "reduced both ways"}, {6, 3, "reduced across, enlarged down"}};
+    vk_present_shape_set((float)w / (float)h);   // the picture over the whole window, whatever the crop's shape
+    for (int i = 0; ok && i < 3; i++) {
+        int crop[4] = {5, 7, w * cases[i].wn / 4, h * cases[i].hn / 4};
+        float worst = scaler_case(img, tex, iw, ih, crop, w, h);
+        // the pass writes 16-bit floats and the copy to the window rounds them to 8 bits: within one step
+        printf("probe-window: scaler %dx%d to %dx%d (%s): largest difference %.3f of 255\n", crop[2], crop[3], w, h,
+               cases[i].what, (double)worst);
+        ok = worst >= 0 && worst <= 1.0f;
+    }
+    vk_present_shape_set(0);
+    vk_queue_lock();
+    vkDeviceWaitIdle(c->device);   // the last present read the image
+    vk_queue_unlock();
+    if (buf) vmaDestroyBuffer(c->vma, buf, ba);
+    if (img) vmaDestroyImage(c->vma, img, ia);
+    free(tex);
+    return ok;
+}
+
 int probe_window(void) {
     vk_hdr_off();   // the checks read 8-bit swapchain pixels
     if (!menu_font_check()) return fail("the menu's font check takes a damaged font or refuses a good one");
@@ -188,6 +365,7 @@ int probe_window(void) {
         return fail("swapchain size after resize");
     }
     printf("probe-window: resized to %dx%d, presents still exact\n", w, h);
+    if (!scaler_check(&s, w, h)) return fail("the present's scaler differs from its filter");
     vk_present_capture(0);
 
     // Vsync: count ticks between two tick edges about 5 s apart.

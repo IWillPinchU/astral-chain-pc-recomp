@@ -8,6 +8,12 @@
 # Changes while the game runs take effect at once. At 60 the in-engine cutscenes run at 60 too, on the real-time clock,
 # so they keep to the voices and music; movies stay at 30.
 # fps = 60
+# Above 60 FPS: EXPERIMENTAL, WORK IN PROGRESS, off by default. 90, 120, 144, 165, 240 or uncapped run gameplay at up to
+# that rate on the 60 fps patch (fps = 60), its speed on the real-time clock; cutscenes stay at 60 and movies at 30.
+# Many timings are still wrong above 60: interface animations, game logic, boss patterns, NPC behaviour and input
+# windows. Known from about 110 fps up: the title screen's ZL + ZR sequence ends about 1.25 s early, and the opening
+# movie cannot be skipped. Changes while the game runs take effect at once.
+# fps_unlock = off
 # Real-time frame step: game speed follows the clock instead of the frame count.
 # realtime = 1
 # Cloth simulation on the real-time clock. Needs realtime = 1.

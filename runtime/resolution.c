@@ -486,8 +486,8 @@ static void res_pick(void) {
         res_size(&w, &h);
         uint32_t page[2] = {w, h};
         memcpy((uint8_t *)rt_patch_page() + RES_PAGE, page, sizeof page);
-        rt_log("resolution: the game renders %ux%u (render-target budget %llu MiB, graphic buffer heap %llu MiB)", w, h,
-               (unsigned long long)(res_budget(w, h) >> 20),
+        rt_log("resolution: the game renders %ux%u (output_res = %s; render-target budget %llu MiB, graphic buffer heap "
+               "%llu MiB)", w, h, asked, (unsigned long long)(res_budget(w, h) >> 20),
                (unsigned long long)((0x8f00000ull + res_gbuf_extra(w, h)) >> 20));
     } else if (rt_patch_enabled(r1062)) {
         rt_log("resolution: the game renders 1888x1062");

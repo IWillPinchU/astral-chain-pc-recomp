@@ -16,6 +16,18 @@
 // What remains:
 //   - the frame limit (AC_FPS): 60 fps by default, 30 fps when the patch is off. The pacer (nvn_api_obj.c) holds
 //     frames to that rate where the game presents faster than it.
+//   - EXPERIMENTAL, work in progress: AC_FPS_UNLOCK (off by default; 90, 120, 144, 165, 240 or uncapped, a 1 ms period)
+//     with AC_FPS at 60: gameplay frames are paced at that rate
+//     instead of the 60 Hz vsync grid (frame_step_gameplay_ns), on the same patch: the step is the real frame time, so
+//     the game keeps its speed (AC_TRACE=perf: speed 1.000 at 120 and uncapped, about 192 fps at 3840x2160 on an
+//     RTX 5090). Cutscenes keep 60 and their held 30, whose steps are in whole vsyncs. The emulated vsync ticker stays
+//     at 60 Hz: the game does not wait on it under the patch, and running it at 120 changed nothing measured.
+//     Measured against 30 and 60 with one scripted walk: the same path and camera; the camera's swing while
+//     strafing leads a little more at higher rates, 30 < 60 < 120 = 240, as input reaches the game sooner.
+//     Known problems from about 110 fps up (a threshold, not a speed-up: measured at 70 .. 180): the title screen's
+//     ZL + ZR sequence, up to the opening movie, takes 1.30 .. 1.39 s against 2.5 .. 2.7 s at 30 .. 100, and PLUS does
+//     not skip the opening movie at 120 (tools/input/new_game.txt). The code behind it is not found yet. The tick-scaled
+//     counters are right (30 ticks a second at 60 and 120), and the map menu's animations keep their timing at 120.
 //   - the world clock (frame_step_world_us): wall time from the first present. Recorded and scripted input
 //     (input.c) runs on it, so a replay presses at the same game time at any frame rate.
 //
@@ -36,6 +48,7 @@
 
 #define STEP_MAX_S (1.0 / 15.0)    // longest step; a longer frame slows the game down
 #define STEP_RESET_S 0.25          // a gap this long (loading, a debugger) restarts the average
+#define FPS_UNCAPPED 1000          // AC_FPS_UNLOCK=uncapped: the pacer's period is 1 ms, below any real frame
 
 static double step_now;   // the step the game used this frame (whole vsyncs: interval / 60)
 static uint64_t last_ns;
@@ -128,6 +141,11 @@ int frame_step_realtime(void) { return 0; }
 // The averaging fields and the carry are cleared, so the original takes over cleanly when the set is switched off.
 static double frame_paced_ms(double dt_ms);
 
+// The step is also kept in the first 16 bytes of the patch page (recomp/patches.py), for the sites that run often
+// enough for a helper call to cost (once per cloth node or per object): `adrp` + `ldr` reads it there with raw words,
+// with no call and no register sync point. +0 the step, +4 minus the step, +8 the whole ticks, +12 the tick flag as
+// a float (1.0 on a frame with a whole tick, else 0.0: a multiplier that holds a per-tick update on the other frames).
+// The same values as rt_fps_step and rt_fps_ticks give, written with them.
 static void fps_publish(float step) {
     uint32_t bits; memcpy(&bits, &step, 4);
     atomic_store_explicit(&g_fps_step_bits, bits, memory_order_relaxed);
@@ -135,6 +153,13 @@ static void fps_publish(float step) {
     uint32_t ticks = (uint32_t)g_fps_rem;
     g_fps_rem -= (double)ticks;
     atomic_store_explicit(&g_fps_ticks, ticks, memory_order_relaxed);
+    uint8_t *page = rt_patch_page();
+    if (page) {
+        *(float volatile *)(page + 0) = step;
+        *(float volatile *)(page + 4) = -step;
+        *(uint32_t volatile *)(page + 8) = ticks;
+        *(float volatile *)(page + 12) = ticks ? 1.0f : 0.0f;
+    }
 }
 
 // The cutscene step of one frame at 60 (30 fps units): the whole vsyncs of the time the cutscene owes, 0 to 4
@@ -519,7 +544,13 @@ void rt_fps_timer(Cpu *c) {
         g_fps_avg_ms = 0;
         g_fps_on_grid = 1;
     } else {
-        double s = frame_paced_ms(dt_ms) * *(float volatile *)(t + 0xDC);
+        // The game's 30/1000 is the float 0x3CF5C28E, one unit in the last place below 0.03f: a 60 Hz period times it
+        // is 0.49999997, two of which are not one 30 fps frame, so a count of N frames by the step ran one 60 fps
+        // frame past 2N (a 10-frame countdown measured 21 frames, 350 ms, for 333 at 30 fps). Taken as 0.03 in double,
+        // a 60 Hz period gives exactly 0.5.
+        double per_ms = *(float volatile *)(t + 0xDC);
+        if (fabs(per_ms - 0.03) < 1e-8) per_ms = 0.03;
+        double s = frame_paced_ms(dt_ms) * per_ms;
         float *ov = *(float *volatile *)((uintptr_t)MOD_MAIN_BASE + 0xDC0F10ull);   // main+0x8A9570's float
         if (ov && *ov > 0.0f) s *= *ov;
         step = s > 2.0 ? 2.0f : s < 1.0 / 16.0 ? 1.0f / 16.0f : (float)s;
@@ -661,6 +692,40 @@ void rt_fps_sector_str(Cpu *c) {
 // 30 fps frames of real time.
 void rt_fps_neg_step_s1(Cpu *c) { FP_SETS(1, -rt_fps_step()); }
 
+// A rate added once a call with no time in it, after the `ldr` of the rate: s<n> = s<n> * step.
+void rt_fps_rate_s0(Cpu *c) { FP_SETS(0, VSF32(0) * rt_fps_step()); }
+void rt_fps_rate_s1(Cpu *c) { FP_SETS(1, VSF32(1) * rt_fps_step()); }
+void rt_fps_rate_s2(Cpu *c) { FP_SETS(2, VSF32(2) * rt_fps_step()); }
+void rt_fps_rate_s0s1(Cpu *c) {
+    float f = rt_fps_step(), x = VSF32(0) * f, y = VSF32(1) * f;
+    FP_SETS(0, x);
+    FP_SETS(1, y);
+}
+
+// The clock's own scale (main+0x91D6F0, `ldr s0, [x8, #0x1c]`), read by what runs while paused: scale * step.
+void rt_fps_scale_s0(Cpu *c) {
+    float s; memcpy(&s, (const uint8_t *)(uintptr_t)c->x[8] + 0x1c, 4);
+    FP_SETS(0, s * rt_fps_step());
+}
+// `fmov s0, #1.0` as a time per call (no clock, or the ignore-pause flag of main+0x3BE5B0): the step.
+void rt_fps_step_s0(Cpu *c) { FP_SETS(0, rt_fps_step()); }
+// Talk countdown (main+0x443EF4): global clock scale * s2 * (whole ticks in a cutscene at 60, else the step).
+void rt_fps_talk_scale_s0(Cpu *c) {
+    uintptr_t holder = *(const volatile uint64_t *)((uintptr_t)MOD_MAIN_BASE + 0xDB8568ull);
+    uintptr_t clk = holder ? *(const uint64_t *)holder : 0;
+    float s = 1.0f;
+    if (clk) memcpy(&s, (const uint8_t *)clk + 0x1c, 4);
+    FP_SETS(0, s * VSF32(2) * (cut60_now ? (float)rt_fps_ticks() : rt_fps_step()));
+}
+
+// The scene parameter blend's countdown (main+0x3FC1CC, `ldr s0, [x21]` before the test that skips the blend's block
+// at 0 or below): the block adds one 30 fps frame of every parameter's change and counts one frame, so it runs on
+// frames with a whole tick only. A countdown below 1.0 is a request to change at once (0.5 under the patch, site
+// main+0x3FD2CC), which the block ends in the frame that made it, as at 30 fps.
+void rt_fps_blend_hold_s0(Cpu *c) {
+    if (!rt_fps_ticks() && VSF32(0) >= 1.0f) FP_SETS(0, 0.0f);
+}
+
 // `sub w8, w8, #1` (no flags), the r2 bank of tap/buffer counters: max(w8 - ticks, 0).
 void rt_fps_sub_w8(Cpu *c) {
     uint32_t w = (uint32_t)c->x[8], t = rt_fps_ticks(), r = w - t;
@@ -669,7 +734,8 @@ void rt_fps_sub_w8(Cpu *c) {
 
 // `add w9, w9, #1` (no flags), the pad auto-repeat count: w9 + ticks. A repeat takes the interval off the count, which
 // leaves it at or above the delay, and nothing fires at or below the delay. So a frame without a tick cannot fire twice,
-// unless the interval is 0.
+// unless the interval is 0. Also the interface text reveal's count (main+0x910d44), whose period is 1 or more: it is
+// set back to 0 when it reaches the period, so a frame without a tick cannot reveal twice either.
 void rt_fps_up_w9(Cpu *c) { c->x[9] = (uint32_t)((uint32_t)c->x[9] + rt_fps_ticks()); }
 
 // The hitstop manager's freeze phase: `sub w9,w9,#1` runs only at 2 or more and stays at 1 or above, and `add w8,w8,#1`
@@ -1286,15 +1352,31 @@ static void frame_limit_live(void) {
     if (freeze && sscanf(freeze, "%u:%u", &fm, &fe) >= 1 && (fm != freeze_ms || fe != freeze_every_ms))
         rt_log("frame rate: test freeze of %u ms, the sound with it, in a cutscene frame every %u ms", fm, fe);
     freeze_ms = fm, freeze_every_ms = fe;
-    int hz = cfg_int("AC_FPS");
-    int on = hz >= 60;
-    if (on == fps60_on && fps_hz) return;
-    fps60_on = on;
-    // the timer does not run at 30: it ends the cutscene run it was in and starts anew at its next call (rt_fps_timer)
-    atomic_fetch_add_explicit(&fps_switches, 1, memory_order_relaxed);
-    fps_hz = on ? 60 : 30;
-    rt_patch_switch(rt_patch_set("fps60"), on);
-    rt_log("frame rate: %d fps%s", fps_hz, on ? " (60 fps patch)" : " (30 fps)");
+    int on = cfg_int("AC_FPS") >= 60;
+    // above 60 (experimental, AC_FPS_UNLOCK, only with the 60 fps patch): gameplay runs and presents at up to that rate
+    // on the same patch; cutscenes stay at 60
+    const char *unlock = cfg_value("AC_FPS_UNLOCK");
+    int hz = !strcmp(unlock, "uncapped") ? FPS_UNCAPPED : !strcmp(unlock, "off") ? 60 : cfg_int("AC_FPS_UNLOCK");
+    int want = !on ? 30 : hz > FPS_UNCAPPED ? FPS_UNCAPPED : hz > 60 ? hz : 60;
+    if (on == fps60_on && want == fps_hz) return;
+    fps_hz = want;
+    if (on != fps60_on) {
+        fps60_on = on;
+        // the timer does not run at 30: it ends the cutscene run it was in and starts anew at its next call
+        // (rt_fps_timer)
+        atomic_fetch_add_explicit(&fps_switches, 1, memory_order_relaxed);
+        rt_patch_switch(rt_patch_set("fps60"), on);
+    }
+    if (fps_hz == FPS_UNCAPPED) rt_log("frame rate: uncapped in gameplay (experimental; cutscenes at 60)");
+    else if (fps_hz > 60) rt_log("frame rate: %d fps in gameplay (experimental; cutscenes at 60)", fps_hz);
+    else rt_log("frame rate: %d fps%s", fps_hz, on ? " (60 fps patch)" : " (30 fps)");
+}
+
+// Above 60 (AC_FPS_UNLOCK): the present period of a gameplay frame, for the pacer (nvn_api_obj.c
+// present_period). 0 at 60 and 30, and in any cutscene: the pacer's own 60 Hz grid then, as before.
+uint64_t frame_step_gameplay_ns(void) {
+    if (!fps60_on || fps_hz <= 60 || in_cutscene) return 0;
+    return (uint64_t)(1e9 / fps_hz + 0.5);
 }
 
 uint64_t frame_step_cap_ns(void) {
@@ -1385,8 +1467,9 @@ void frame_step_present(uint64_t display_ns, int interval) {
     double dt = last_ns && display_ns > last_ns ? (double)(display_ns - last_ns) * 1e-9 : 0;
     if (interval > 0) step_now = interval / 60.0;
     last_ns = display_ns;
-    // The game clock of untimed script lines: what the game stepped this frame, whole vsyncs.
-    double game = step_now;
+    // The game clock of untimed script lines: what the game stepped this frame, whole vsyncs; above 60 in gameplay the
+    // game's own step (a frame is less than a vsync there)
+    double game = frame_step_gameplay_ns() ? rt_fps_step() / 30.0 : step_now;
     atomic_store_explicit(&game_us, atomic_load_explicit(&game_us, memory_order_relaxed) + (uint64_t)(game * 1e6 + 0.5),
                           memory_order_relaxed);
     world_clock(dt, game);

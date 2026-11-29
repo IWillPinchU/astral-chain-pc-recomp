@@ -203,6 +203,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "Frame rate",
     [UI_MENU_FPS_LIMIT_DESC] = "60 FPS runs the game's 60 fps patch; 30 FPS switches it off. Read live.",
     [UI_MENU_FPS_30] = "30 FPS", [UI_MENU_FPS_60] = "60 FPS",
+    [UI_MENU_FPS_UNLOCK] = "Above 60 FPS (experimental, WIP)",
+    [UI_MENU_FPS_UNLOCK_DESC] = "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; "
+                                "cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, "
+                                "game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be "
+                                "skipped). Read live.",
+    [UI_MENU_FPS_UNLOCK_UNCAPPED] = "Uncapped", [UI_MENU_FPS_UNLOCK_WIP] = "experimental, WIP",
+    [UI_MENU_FPS_UNLOCK_NEEDS_60] = "Needs 60 FPS",
     [UI_MENU_REALTIME] = "Game speed follows the clock",
     [UI_MENU_REALTIME_DESC] = "Steps the game by real time, so a slow frame does not slow the game down.",
     [UI_MENU_CLOTH_REALTIME] = "Cloth on the clock",

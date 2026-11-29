@@ -766,7 +766,9 @@ int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, ui
     double slots = hz > 0.0 ? hz * (double)period_ns / 1e9 : 0.0;
     int fifo = !strcmp(gfx_window_present_mode(), "fifo");
     if (s == 1) {   // auto: largest multiplier cleanly inside refresh at the configured frame rate
-        double auto_slots = hz > 0.0 ? (limit_hz > 0.0 ? hz / limit_hz : slots) : 0.0;
+        double eff_limit = (limit_hz > 0.0 && limit_hz < 1000.0 && !(limit_hz > 60.0 && frame_step_in_cutscene()))
+                               ? limit_hz : 0.0;
+        double auto_slots = hz > 0.0 ? (eff_limit > 0.0 ? hz / eff_limit : slots) : 0.0;
         m = auto_slots > 0.0 ? fit_with_hysteresis(auto_slots, G.auto_m) : 2;
         G.auto_m = m;
     } else {

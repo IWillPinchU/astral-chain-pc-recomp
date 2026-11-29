@@ -573,6 +573,26 @@ msgctxt "UI_MENU_FPS_60"
 msgid "60 FPS"
 msgstr "60 FPS"
 
+msgctxt "UI_MENU_FPS_UNLOCK"
+msgid "Above 60 FPS (experimental, WIP)"
+msgstr "Выше 60 FPS (экспериментально, в разработке)"
+
+msgctxt "UI_MENU_FPS_UNLOCK_DESC"
+msgid "Experimental, work in progress. Lets gameplay run above 60 FPS, up to the chosen rate; cutscenes stay at 60. Many timings are still wrong above 60 FPS: interface animations, game logic, boss patterns, NPC behaviour and input windows (the opening movie cannot be skipped). Read live."
+msgstr "Экспериментально, в разработке. Позволяет игровому процессу идти выше 60 FPS, до выбранной частоты; заставки остаются на 60. Выше 60 FPS многие тайминги ещё неверны: анимации интерфейса, игровая логика, паттерны боссов, поведение NPC и окна ввода (вступительный ролик нельзя пропустить). Применяется сразу."
+
+msgctxt "UI_MENU_FPS_UNLOCK_UNCAPPED"
+msgid "Uncapped"
+msgstr "Без ограничения"
+
+msgctxt "UI_MENU_FPS_UNLOCK_WIP"
+msgid "experimental, WIP"
+msgstr "экспериментально, в разработке"
+
+msgctxt "UI_MENU_FPS_UNLOCK_NEEDS_60"
+msgid "Needs 60 FPS"
+msgstr "Нужно 60 FPS"
+
 msgctxt "UI_MENU_REALTIME"
 msgid "Game speed follows the clock"
 msgstr "Скорость игры по часам"

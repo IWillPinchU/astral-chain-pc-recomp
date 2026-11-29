@@ -69,7 +69,8 @@ static uint64_t frame_period(uint64_t at, uint64_t cap_ns) {
     static uint64_t ring[RING], prev_at, prev_cap, prev_nom, period = 16666667;
     static int head, count;
     double lim = frame_step_limit_hz();
-    uint64_t nom = cap_ns ? cap_ns : (lim > 0.0 ? (uint64_t)(1e9 / lim + 0.5) : 0);
+    double eff_lim = (lim > 0.0 && lim < 1000.0 && !(lim > 60.0 && frame_step_in_cutscene())) ? lim : 0.0;
+    uint64_t nom = cap_ns ? cap_ns : (eff_lim > 0.0 ? (uint64_t)(1e9 / eff_lim + 0.5) : 0);
     int nom_changed = nom && prev_nom && (nom > prev_nom + 500000ull || prev_nom > nom + 500000ull);
     if (cap_ns != prev_cap || nom_changed || (!prev_nom && nom)) {
         prev_cap = cap_ns;

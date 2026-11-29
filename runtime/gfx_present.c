@@ -852,6 +852,26 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
+// One line whenever the way the game's picture reaches the window changes (a resize, a movie's 16:9 inside a wide
+// window): the picture's size, where it is shown, the window, and the size of the scene under it (smaller than the
+// picture while an upscaler runs, resolution.c), with how many window pixels one scene pixel covers on each axis.
+// That last pair is what a report about a soft or jagged picture is read with: with the wide view a 2560x1440 scene
+// shown over 5120x1440 covers 2.00 x 1.00, twice as coarse across as down, whatever the upscaling mode is called.
+// vk_fsr.c logs which filter does the scaling. At most 64 lines a run.
+static void log_picture(int cw, int ch, const int to[4]) {
+    static int seen[6], lines;
+    unsigned scene[2] = {(unsigned)cw, (unsigned)ch};
+    if (res_scene_reduced()) res_scene_size(scene);
+    int now[6] = {cw, ch, to[2], to[3], (int)scene[0], (int)scene[1]};
+    if (!memcmp(now, seen, sizeof now) || lines >= 64) return;
+    memcpy(seen, now, sizeof now);
+    lines++;
+    rt_log("gfx: picture %dx%d shown at %dx%d in the %ux%u window (shape %.4f); the scene under it is %ux%u: one scene "
+           "pixel covers %.2f x %.2f window pixels", cw, ch, to[2], to[3], g_sc_ext.width, g_sc_ext.height,
+           (double)to[2] / (double)to[3], scene[0], scene[1], (double)to[2] / (double)scene[0],
+           (double)to[3] / (double)scene[1]);
+}
+
 // vk_present_pre_record: set and taken on the present thread only (vk_backend.c present_main)
 static VkImage (*g_pre_record)(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt);
 void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt)) {
@@ -942,6 +962,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     const int rect[4] = {cx, cy, cw, ch};
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
+    if (general) log_picture(cw, ch, to);
     if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

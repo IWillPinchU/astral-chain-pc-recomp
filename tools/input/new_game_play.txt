@@ -1,0 +1,19 @@
+# A played new game, from the title screen through the character screen to the motorway, with ZR held there until
+# 69 s. Needs a blank profile (--profile on a new empty folder): with a save present the title screen leads elsewhere
+# and every later press is out of step. Recorded at 60 fps with AC_INPUT_RECORD, so replay it with AC_FPS=60 and
+# --seconds 72. Timed lines (@ms of the world clock, from the first present).
+0 LSTICK 389 67 1
+@7820.0 ZL 183.3
+@7820.0 ZR 183.3
+@13520.0 PLUS 200.0
+@14120.0 PLUS 583.3
+@16903.4 A 250.0
+@18853.4 A 200.0
+@20486.8 DOWN 83.3
+@21586.8 A 166.7
+@23070.1 B 116.7
+@24203.5 DOWN 100.0
+@25153.5 DOWN 116.7
+@26220.2 DOWN 100.0
+@27253.6 A 133.3
+@51637.4 ZR 17417.0

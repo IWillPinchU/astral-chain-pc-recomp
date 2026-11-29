@@ -257,13 +257,14 @@ static int vtable_ok(void) {
     return ok;
 }
 
-// The version of the frame generation model NGX loaded, {major, minor, build} from the module's version resource
-// (VS_FIXEDFILEINFO, found by its signature), and whether it is the file beside the executable (dir, with its trailing
-// separator) or the driver's. 0 when no such module is in the process, or outside Windows, where the model's version
-// is in its file name and NGX's choice is not looked up: frame generation then stays as NGX reports it.
-static int fg_model_version(unsigned v[3], const wchar_t *dir, int *own) {
+// The version of a model NGX loaded (module: nvngx_dlss.dll, the upscaler's, or nvngx_dlssg.dll, frame generation's),
+// {major, minor, build} from the module's version resource (VS_FIXEDFILEINFO, found by its signature), and whether it
+// is the file beside the executable (dir, with its trailing separator) or the driver's. 0 when no such module is in
+// the process, or outside Windows, where the model's version is in its file name and NGX's choice is not looked up:
+// frame generation then stays as NGX reports it.
+static int ngx_model_version(const wchar_t *module, unsigned v[3], const wchar_t *dir, int *own) {
 #ifdef _WIN32
-    HMODULE m = GetModuleHandleW(L"nvngx_dlssg.dll");
+    HMODULE m = GetModuleHandleW(module);
     HRSRC r = m ? FindResourceW(m, MAKEINTRESOURCEW(1), (LPCWSTR)RT_VERSION) : NULL;
     HGLOBAL g = r ? LoadResource(m, r) : NULL;
     const unsigned char *d = g ? LockResource(g) : NULL;
@@ -280,9 +281,22 @@ static int fg_model_version(unsigned v[3], const wchar_t *dir, int *own) {
         return 1;
     }
 #else
-    (void)v, (void)dir, (void)own;
+    (void)module, (void)v, (void)dir, (void)own;
 #endif
     return 0;
+}
+
+// The upscaler's model for a log line: "; model 310.2.1 beside the executable", or nothing while NGX has not loaded
+// it (it may wait for the first feature) and outside Windows. The model is the player's file, so two machines on the
+// same version of the port can run different ones: a report about DLSS's picture is read with this.
+static const wchar_t *ngx_dir;   // the executable's folder, as vk_dlaa_init gave it to NGX
+static const char *dlss_model_text(char *out, size_t n) {
+    unsigned v[3];
+    int own = 0;
+    out[0] = 0;
+    if (ngx_dir && ngx_model_version(L"nvngx_dlss.dll", v, ngx_dir, &own))
+        snprintf(out, n, "; model %u.%u.%u %s", v[0], v[1], v[2], own ? "beside the executable" : "from the driver");
+    return out;
 }
 
 // AC_NGX_LOG=1 or 2 (test): NGX's own log lines (2: verbose) in the port's log, through the logging callback of
@@ -334,6 +348,7 @@ void vk_dlaa_init(void) {
     common.path_list.length = 1;
     const void *info = &common;
 #endif
+    ngx_dir = wdir;
     // 231313132: the application id NVIDIA's DLSS samples use for builds without an NVIDIA-issued id
     const VkCtx *c = vk_ctx();
     NgxResult r = N.init(231313132ull, wdir, c->instance, c->phys, c->device, vkGetInstanceProcAddr,
@@ -367,7 +382,7 @@ void vk_dlaa_init(void) {
     char fg_model[96] = "";
     unsigned mv[3];
     int own = 0;
-    if (fg && fg_model_version(mv, wdir, &own)) {
+    if (fg && ngx_model_version(L"nvngx_dlssg.dll", mv, wdir, &own)) {
         snprintf(fg_model, sizeof fg_model, "; model %u.%u.%u %s", mv[0], mv[1], mv[2],
                  own ? "beside the executable" : "from the driver");
         if (mv[0] < 310 || (mv[0] == 310 && mv[1] < 4)) {
@@ -384,8 +399,9 @@ void vk_dlaa_init(void) {
 #else
     const char *model = "libnvidia-ngx-dlss.so.<version> next to astralchain";
 #endif
-    rt_log("dlaa: NGX up; DLSS %s%s%s%s", avail ? "available" : "NOT available (is ", avail ? "" : model,
-           avail ? "" : "?)", driver ? "; the driver needs an update" : "");
+    char dm[96];
+    rt_log("dlaa: NGX up; DLSS %s%s%s%s%s", avail ? "available" : "NOT available (is ", avail ? "" : model,
+           avail ? "" : "?)", driver ? "; the driver needs an update" : "", dlss_model_text(dm, sizeof dm));
 }
 
 // ---------------------------------------------------------------- where the upscaler runs in Astral Chain's frame
@@ -1033,8 +1049,10 @@ static int dl_create(VkCommandBuffer cb, struct Size *e, int hdr, const char *wh
     double ms = (double)(plat_now_ns() - t0) / 1e6;
     *res = r;
     if (!NGX_OK(r) || !e->feat) return e->feat = NULL, 0;
-    rt_log("dlaa: DLSS feature created at %ux%u to %ux%u, quality value %d, preset %c, %s colour, in %.1f ms (%s)", w, h,
-           ow, oh, q, q == 0 ? 'M' : q == 3 ? 'L' : 'K', hdr ? "linear" : "LDR", ms, where);
+    char dm[96];
+    rt_log("dlaa: DLSS feature created at %ux%u to %ux%u, quality value %d, preset %c, %s colour, in %.1f ms (%s)%s", w, h,
+           ow, oh, q, q == 0 ? 'M' : q == 3 ? 'L' : 'K', hdr ? "linear" : "LDR", ms, where,
+           dlss_model_text(dm, sizeof dm));
     return 1;
 }
 

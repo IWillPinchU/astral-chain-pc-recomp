@@ -309,7 +309,16 @@ Every guest thread is a host thread. Astral Chain assumes Horizon's scheduler: t
   `rt_res_gbuf_w1`, `rt_res_bufroot_w1`): at 3840x2160 the fixed size ran full in play and the allocator crashed.
   1.0.1 has no `aspect` set and no HUD layouts for other shapes; its wider pictures come from the `wide` set below. The
   game always renders its picture at its own size: nothing enlarges its render targets from outside (the former
-  `ssaa`). When the window is larger than the output, `vk_fsr.c` runs AMD FSR 1 (EASU, RCAS) on the present. An
+  `ssaa`). When the window is larger than the output, `vk_fsr.c` runs AMD FSR 1 (EASU, RCAS) on the present. When it
+  is smaller on at least one axis, `shaders/downscale.comp` takes EASU's place and filters each axis on its own: an
+  area average where the axis is reduced, Lanczos 2 kept between the two middle texels where it is enlarged, then
+  RCAS. Both can happen at once with the wide view below: 3840x2160 on a 5120x1440 screen is reduced in height and
+  enlarged in width. Up to 1.24.0 the area average did both axes, and at 3840 -> 5120 two columns of every four were
+  copies of one texel and two were mixes of two: on a frame of the opening motorway drawn with the 32:9 camera, the
+  mean step between neighbouring columns varied by 2.01 times with the column's place in its group of four (2.49
+  after RCAS 80), and by 1.19 times (1.33) with Lanczos 2. A slanted edge then alternated hard and soft steps, which a
+  player on a 32:9 screen with `output_res = 3840x2160` and DLSS reported as a more jagged picture. `--probe-window`
+  compares the pass with the same filter computed on the CPU. An
   `output_res` that is not 16:9 (more than 1% off, `res_is_16x9`) also switches on the
   `aspect` patch set, which hands the output's ratio to the camera, and `romfs.c` `overlay_init` loads the
   `romfs-patches-<w>x<h>` overlay for it when it exists (`tools/make_romfs_patches.py --aspect`, laid out by
