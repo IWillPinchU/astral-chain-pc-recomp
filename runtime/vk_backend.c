@@ -61,35 +61,45 @@ static void wait_until(uint64_t at) {
     while (kern_now_ns() < at) plat_yield();
 }
 
-// The game's frame period, for frame generation's pacing (vk_dlssg.c): an unbiased telescoping average of the pacer's
-// display times over up to 16 frames (so alternating short/long bursts cannot bias the estimate upward), snapping
-// immediately when the active FIFO VRR cap changes and resetting across pauses or hitches (> 80 ms).
+// The game's frame period, for frame generation's pacing (vk_dlssg.c): median of individual per-frame intervals
+// over up to 16 frames (immune to single-frame hitches, snapping to nominal target within +-3% and on cap/limit
+// changes or pauses > 80 ms).
 static uint64_t frame_period(uint64_t at, uint64_t cap_ns) {
     enum { RING = 16 };
-    static uint64_t ring[RING], prev_at, prev_cap, period = 16666667;
+    static uint64_t ring[RING], prev_at, prev_cap, prev_nom, period = 16666667;
     static int head, count;
-    if (cap_ns != prev_cap) {
+    double lim = frame_step_limit_hz();
+    uint64_t nom = cap_ns ? cap_ns : (lim > 0.0 ? (uint64_t)(1e9 / lim + 0.5) : 0);
+    int nom_changed = nom && prev_nom && (nom > prev_nom + 500000ull || prev_nom > nom + 500000ull);
+    if (cap_ns != prev_cap || nom_changed || (!prev_nom && nom)) {
         prev_cap = cap_ns;
+        prev_nom = nom;
         head = count = 0;
-        if (cap_ns) {
-            period = cap_ns;
-        } else {
-            double lim = frame_step_limit_hz();
-            if (lim > 0.0) period = (uint64_t)(1e9 / lim + 0.5);
-        }
+        if (nom) period = nom;
     }
     if (!at) {
         head = count = 0;
         prev_at = 0;
     } else {
-        if (prev_at && (at <= prev_at || at - prev_at > 80000000ull)) head = count = 0;
-        ring[head] = at;
-        head = (head + 1) % RING;
-        if (count < RING) count++;
-        if (count >= 8) {
-            int oldest = (head + RING - count) % RING;
-            uint64_t avg = (at - ring[oldest]) / (uint64_t)(count - 1);
-            if (avg >= 4000000ull && avg <= 100000000ull) period = (period * 3 + avg) / 4;
+        uint64_t dt = prev_at && at > prev_at ? at - prev_at : 0;
+        if (dt > 80000000ull) {
+            head = count = 0;
+        } else if (dt >= 4000000ull) {
+            ring[head] = dt;
+            head = (head + 1) % RING;
+            if (count < RING) count++;
+            if (count >= 5) {
+                uint64_t sorted[RING];
+                for (int i = 0; i < count; i++) {
+                    uint64_t x = ring[i];
+                    int j = i;
+                    while (j > 0 && sorted[j - 1] > x) { sorted[j] = sorted[j - 1]; j--; }
+                    sorted[j] = x;
+                }
+                uint64_t med = sorted[count / 2];
+                if (nom && med >= nom * 97 / 100 && med <= nom * 103 / 100) period = nom;
+                else period = (period * 3 + med) / 4;
+            }
         }
         prev_at = at;
     }
@@ -97,12 +107,131 @@ static uint64_t frame_period(uint64_t at, uint64_t cap_ns) {
     return period;
 }
 
+typedef struct {
+    uint64_t tag, frame, at, queued, period, f_ready, t0;
+    int n, made, preblit;
+} PacerItem;
+#define PACER_CAP 2
+static PlatMutex pac_l = PLAT_MUTEX_INIT;
+static PlatCond pac_cv = PLAT_COND_INIT;
+static PacerItem pac_q[PACER_CAP];
+static int pac_head, pac_n, pac_busy, pac_started;
+static uint64_t pac_next_tag;
+
+static void pacer_drain(void) {
+    plat_mutex_lock(&pac_l);
+    while (pac_n || pac_busy) plat_cond_wait(&pac_cv, &pac_l);
+    plat_mutex_unlock(&pac_l);
+}
+
+static void pacer_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_HIGHEST);
+    uint64_t last = 0, last_queued = 0, flip_prev = 0, fg_last_flip = 0;
+    plat_mutex_lock(&pac_l);
+    for (;;) {
+        while (!pac_n) plat_cond_wait(&pac_cv, &pac_l);
+        PacerItem p = pac_q[pac_head];
+        pac_head = (pac_head + 1) % PACER_CAP;
+        pac_n--;
+        pac_busy = 1;
+        plat_cond_broadcast(&pac_cv);
+        plat_mutex_unlock(&pac_l);
+
+        int gpu_ok = 1, tr_n = 0;
+        int64_t ready_off_ns = 0, t0_off_ns = 0;
+        uint64_t tr_dt[8] = {0}, tr_dur[8] = {0}, tr_step = 0, tr_phase = 0, t1 = 0;
+        if (p.made < 0) {
+            fg_last_flip = 0, flip_prev = 0;
+            wait_until(p.at);
+            t1 = kern_now_ns();
+            vk_present_flip_tag(p.tag);
+        } else {
+            uint64_t base = p.at ? p.at : p.t0, step = p.period / (uint64_t)(p.n + 1);
+            if (p.f_ready && !vk_sync_wait_gpu(p.f_ready, 0)) {
+                uint64_t now_w = kern_now_ns();
+                uint64_t wait_end = (base > p.t0 ? base : p.t0) + p.period;
+                gpu_ok = now_w < wait_end ? vk_sync_wait_gpu(p.f_ready, wait_end - now_w) : 0;
+            }
+            uint64_t t_ready = kern_now_ns();
+            t0_off_ns = (int64_t)p.t0 - (int64_t)base;
+            ready_off_ns = (int64_t)t_ready - (int64_t)base;
+            uint64_t anchor = t_ready > base ? t_ready : base;
+            uint64_t flip_step = step;
+            if (p.at && fg_last_flip && fg_last_flip + step > base && fg_last_flip < base + p.period * 2) {
+                uint64_t step_c = step - step / 32;
+                uint64_t want = fg_last_flip + step_c;
+                if (want > anchor) anchor = want;
+                if (anchor > base) flip_step = step_c;
+            }
+            tr_step = flip_step;
+            tr_phase = anchor > base ? anchor - base : 0;
+            for (int k = 1; k <= p.made; k++) {
+                wait_until(anchor + (uint64_t)(k - 1) * flip_step);
+                uint64_t fa = (rt_trace & RT_TRACE_PRESENT) ? kern_now_ns() : 0;
+                vk_present_flip_tag(p.tag);
+                if (fa && tr_n < 7) {
+                    uint64_t fb = kern_now_ns();
+                    tr_dt[tr_n] = flip_prev ? fa - flip_prev : 0;
+                    tr_dur[tr_n] = fb - fa;
+                    flip_prev = fa;
+                    tr_n++;
+                }
+                plat_mutex_lock(&pac_l);
+                plat_cond_broadcast(&pac_cv);
+                plat_mutex_unlock(&pac_l);
+            }
+            wait_until(anchor + (uint64_t)p.n * flip_step);
+            t1 = kern_now_ns();
+            vk_present_flip_tag(p.tag);
+            fg_last_flip = p.at ? t1 : 0;
+        }
+        if (rt_trace & RT_TRACE_PRESENT) {
+            uint64_t fb = kern_now_ns();
+            if (tr_n < 8) {
+                tr_dt[tr_n] = flip_prev ? t1 - flip_prev : 0;
+                tr_dur[tr_n] = fb - t1;
+                tr_n++;
+            }
+            flip_prev = t1;
+            rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target, %d generated",
+                   (unsigned long long)p.frame, last ? (t1 - last) / 1e6 : 0.0,
+                   last_queued ? (p.queued - last_queued) / 1e6 : 0.0, (t1 - p.t0) / 1e6,
+                   p.at && t1 > p.at ? (t1 - p.at) / 1e6 : 0.0, p.made);
+            if (p.made > 0) {
+                char buf[256];
+                int pos = 0;
+                for (int i = 0; i < tr_n && pos < (int)sizeof buf - 32; i++)
+                    pos += snprintf(buf + pos, sizeof buf - (size_t)pos, "%s%.2f(%.2f)",
+                                    i ? ", " : "", tr_dt[i] / 1e6, tr_dur[i] / 1e6);
+                rt_log("present-fg: frame %llu period=%.2f step=%.2f phase=%.2f t0-base=%+.2f ready-base=%+.2f gpu_ok=%d preblit=%d flips=[%s]",
+                       (unsigned long long)p.frame, p.period / 1e6, tr_step / 1e6, tr_phase / 1e6,
+                       t0_off_ns / 1e6, ready_off_ns / 1e6, gpu_ok, p.preblit, buf);
+            }
+        }
+        last = t1;
+        last_queued = p.queued;
+        plat_mutex_lock(&pac_l);
+        pac_busy = 0;
+        plat_cond_broadcast(&pac_cv);
+    }
+}
+
+static void pacer_push(const PacerItem *p) {
+    plat_mutex_lock(&pac_l);
+    if (!pac_started) {
+        if (!plat_thread_spawn(pacer_main, NULL, "vk pacer", 0)) rt_fatal("vk: cannot start the pacer thread");
+        pac_started = 1;
+    }
+    while (pac_n >= PACER_CAP) plat_cond_wait(&pac_cv, &pac_l);
+    pac_q[(pac_head + pac_n) % PACER_CAP] = *p;
+    pac_n++;
+    plat_cond_broadcast(&pac_cv);
+    plat_mutex_unlock(&pac_l);
+}
+
 static void present_main(void *arg) {
     (void)arg;
-    enum { FG_PHASE_WIN = 24, FG_UNSTEADY_WIN = 20 };
-    uint64_t last = 0, last_queued = 0, flip_prev = 0, fg_phase = 0, fg_prev_at = 0;
-    uint64_t fg_lag[FG_PHASE_WIN] = {0};
-    int fg_prev_n = 0, fg_lag_i = 0, fg_lag_n = 0, fg_unsteady = 0;
     plat_mutex_lock(&pl);
     for (;;) {
         while (!pending) plat_cond_wait(&pcv, &pl);
@@ -116,7 +245,22 @@ static void present_main(void *arg) {
         uint64_t period = frame_period(j.at, vk_dlssg_fifo_period_ns());
         // frame generation: n frames made from this one and the last go out before it (vk_dlssg.c)
         int n = vk_dlssg_begin(&j.fg, j.image, j.format, (uint32_t)j.w, (uint32_t)j.h, period);
+        uint64_t tag = ++pac_next_tag;
+        int need = n > 0 ? n + 1 : 1;
+        if (n == 0) {
+            pacer_drain();
+        } else {
+            uint32_t sc_n = vk_present_swapchain_images();
+            int max_q = sc_n > 3 ? (int)sc_n - 2 : 7;
+            if (max_q < need) max_q = need;
+            plat_mutex_lock(&pac_l);
+            while (pac_n >= PACER_CAP || (vk_present_queued_flips() + need > max_q && (pac_n || pac_busy)))
+                plat_cond_wait(&pac_cv, &pac_l);
+            plat_mutex_unlock(&pac_l);
+        }
+
         vk_present_frame_id(n ? 0 : j.lid);          // the blit's present, and the submission after it, are the frame's
+        vk_present_set_tag(tag);
         vk_lowlat_submit_frame(j.lid);
         vk_hdr_set_scene(j.scene, j.scene_format);   // read by the HDR encode in this blit
         vk_fsr_presharp_set(j.presharp);             // and by FSR's step in it
@@ -134,12 +278,14 @@ static void present_main(void *arg) {
         if (preblit) {
             for (int k = 2; k <= made; k++) {
                 vk_present_fg(1, 1);
+                vk_present_set_tag(tag);
                 vk_dlssg_prepare_subframe(k);
                 vk_present_blit(vk_dlssg_image(k), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
                 vk_dlssg_prepare_subframe(0);
             }
             vk_present_fg(0, 1);   // the game's own frame, the last picture of its set
             vk_present_frame_id(j.lid);
+            vk_present_set_tag(tag);
             vk_present_blit(vk_dlssg_image(0), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
         }
         // the frame is on the GPU up to that value; with frame generation up to its own work, since its blit waits for
@@ -150,107 +296,35 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
-        int gpu_ok = 1, tr_n = 0;
-        int64_t ready_off_ns = 0, t0_off_ns = 0;
-        uint64_t tr_dt[8] = {0}, tr_dur[8] = {0}, tr_step = 0;
-        if (made < 0) {
-            fg_prev_n = 0, fg_phase = 0, fg_lag_i = 0, fg_lag_n = 0, fg_prev_at = 0, fg_unsteady = 0, flip_prev = 0;
-            wait_until(j.at);
-        } else {
-            // The game's frame goes out n/(n+1) of a period after the set's anchor, the generated ones before it at
-            // even steps from the anchor on (with none made, the first blit showed the game's frame: at the same time).
-            // Wait for the first blit on the GPU (bounded to one period) so the first flip does not queue ahead of GPU
-            // completion; track the GPU-ready phase over a sliding window (zero self-feedback) only while j.at
-            // advances steadily by period so backpressured or post-hitch jumps fall back to max(base, t_ready).
-            if (n != fg_prev_n || !j.at) fg_phase = 0, fg_lag_i = 0, fg_lag_n = 0, fg_prev_at = 0, fg_unsteady = 0;
-            if (j.at && fg_prev_at) {
-                uint64_t db = j.at > fg_prev_at ? j.at - fg_prev_at : 0;
-                if (db < period * 4 / 5 || db > period * 6 / 5) fg_unsteady = FG_UNSTEADY_WIN;
-                else if (fg_unsteady > 0) fg_unsteady--;
-            }
-            fg_prev_at = j.at;
+        if (made > 0 && !preblit) {
+            pacer_drain();
             uint64_t base = j.at ? j.at : t0, step = period / (uint64_t)(n + 1);
             uint64_t wait_end = (base > t0 ? base : t0) + period;
-            if (f && t0 < wait_end) gpu_ok = vk_sync_wait_gpu(f, wait_end - t0);
-            else if (f) gpu_ok = 0;
+            if (f && t0 < wait_end) vk_sync_wait_gpu(f, wait_end - t0);
             uint64_t t_ready = kern_now_ns();
-            t0_off_ns = (int64_t)t0 - (int64_t)base;
-            ready_off_ns = (int64_t)t_ready - (int64_t)base;
-            tr_step = step;
-            if (fg_unsteady > 0) {
-                fg_phase = 0, fg_lag_i = 0, fg_lag_n = 0;
-            } else {
-                uint64_t lag = (j.at && t_ready > base) ? (t_ready - base) : 0;
-                uint64_t max_phase = period * 2 > 1000000ull ? period * 2 - 1000000ull : 0;
-                uint64_t lag_c = lag > max_phase ? max_phase : lag;
-                fg_lag[fg_lag_i] = lag_c;
-                fg_lag_i = (fg_lag_i + 1) % FG_PHASE_WIN;
-                if (fg_lag_n < FG_PHASE_WIN) fg_lag_n++;
-                uint64_t target_phase = 0;
-                for (int i = 0; i < fg_lag_n; i++) {
-                    if (fg_lag[i] > target_phase) target_phase = fg_lag[i];
-                }
-                if (target_phase >= fg_phase) fg_phase = target_phase;
-                else fg_phase = fg_phase > target_phase + 150000ull ? fg_phase - 150000ull : target_phase;
-            }
-            uint64_t anchor = base + fg_phase;
-            if (t_ready > anchor) anchor = t_ready;
-            fg_prev_n = n;
+            uint64_t anchor = t_ready > base ? t_ready : base;
             for (int k = 1; k <= made; k++) {
-                if (!preblit && k > 1) {
+                if (k > 1) {
                     vk_present_fg(1, 1);
+                    vk_present_set_tag(tag);
                     vk_dlssg_prepare_subframe(k);
                     vk_present_blit(vk_dlssg_image(k), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
                     vk_dlssg_prepare_subframe(0);
                 }
                 wait_until(anchor + (uint64_t)(k - 1) * step);
-                uint64_t fa = (rt_trace & RT_TRACE_PRESENT) ? kern_now_ns() : 0;
-                vk_present_flip();
-                if (fa && tr_n < 7) {
-                    uint64_t fb = kern_now_ns();
-                    tr_dt[tr_n] = flip_prev ? fa - flip_prev : 0;
-                    tr_dur[tr_n] = fb - fa;
-                    flip_prev = fa;
-                    tr_n++;
-                }
+                vk_present_flip_tag(tag);
             }
-            if (!preblit && made > 0) {
-                vk_present_fg(0, 1);   // the game's own frame, the last picture of its set
-                vk_present_frame_id(j.lid);
-                vk_present_blit(vk_dlssg_image(0), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
-            }
+            vk_present_fg(0, 1);
+            vk_present_frame_id(j.lid);
+            vk_present_set_tag(tag);
+            vk_present_blit(vk_dlssg_image(0), VK_IMAGE_LAYOUT_GENERAL, vk_dlssg_format(), j.w, j.h, crop);
             wait_until(anchor + (uint64_t)n * step);
+            vk_present_flip_tag(tag);
+        } else {
+            PacerItem pi = {.tag = tag, .frame = j.frame, .at = j.at, .queued = j.queued, .period = period,
+                            .f_ready = f, .t0 = t0, .n = n, .made = made, .preblit = preblit};
+            pacer_push(&pi);
         }
-        uint64_t t1 = kern_now_ns();
-        vk_present_flip();
-        // AC_TRACE=present: one line per present: the host present's interval, the interval of the game's present
-        // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
-        // and with frame generation the frames made before the game's (-1: none were asked for)
-        if (rt_trace & RT_TRACE_PRESENT) {
-            uint64_t fb = kern_now_ns();
-            if (tr_n < 8) {
-                tr_dt[tr_n] = flip_prev ? t1 - flip_prev : 0;
-                tr_dur[tr_n] = fb - t1;
-                tr_n++;
-            }
-            flip_prev = t1;
-            rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target, %d generated",
-                   (unsigned long long)j.frame, last ? (t1 - last) / 1e6 : 0.0,
-                   last_queued ? (j.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
-                   j.at && t1 > j.at ? (t1 - j.at) / 1e6 : 0.0, made);
-            if (made > 0) {
-                char buf[256];
-                int pos = 0;
-                for (int i = 0; i < tr_n && pos < (int)sizeof buf - 32; i++)
-                    pos += snprintf(buf + pos, sizeof buf - (size_t)pos, "%s%.2f(%.2f)",
-                                    i ? ", " : "", tr_dt[i] / 1e6, tr_dur[i] / 1e6);
-                rt_log("present-fg: frame %llu period=%.2f step=%.2f phase=%.2f t0-base=%+.2f ready-base=%+.2f gpu_ok=%d preblit=%d flips=[%s]",
-                       (unsigned long long)j.frame, period / 1e6, tr_step / 1e6, fg_phase / 1e6,
-                       t0_off_ns / 1e6, ready_off_ns / 1e6, gpu_ok, preblit, buf);
-            }
-        }
-        last = t1;
-        last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
         plat_mutex_lock(&pl);
     }
@@ -774,6 +848,7 @@ void vk_backend_shutdown(void) {
     replay_drain(DR_FINISH);
     gfx_exit_log();
     vk_present_drain();
+    pacer_drain();
     vk_sync_shutdown();
     vk_mem_shutdown();
     vk_shutdown();

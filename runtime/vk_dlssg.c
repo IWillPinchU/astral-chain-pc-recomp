@@ -722,10 +722,11 @@ void vk_dlssg_prepare_subframe(int k) {
     }
 }
 
-// Reflex / VRR effective ceiling: H_eff = H - H^2 / 3600 (120 -> 116.0, 144 -> 138.2, 165 -> 157.4, 240 -> 224.0 Hz).
+// VRR effective ceiling with ~1.1 ms scanout-jitter margin so FIFO FG stays clear of max-refresh V-Sync bounces
+// (60 -> 56.3, 120 -> 106.0, 144 -> 124.3, 165 -> 139.6, 240 -> 190.0 Hz).
 static double vrr_eff_hz(double hz) {
     if (hz <= 0.0) return 0.0;
-    double eff = hz - (hz * hz) / 3600.0;
+    double eff = 1000.0 / (1000.0 / hz + 1.1);
     return eff > hz * 0.5 ? eff : hz * 0.5;
 }
 
@@ -835,9 +836,14 @@ int vk_dlssg_encoded(VkImage img) {
 uint64_t gfx_fg_fifo_period_ns(uint64_t base_ns, int in_cutscene) {
     uint64_t out = 0;
     int m = plat_cas32(&G.fifo_want_m, 0, 0);
-    double hz = (!in_cutscene && m >= 2 && !strcmp(gfx_window_present_mode(), "fifo")) ? gfx_window_refresh_hz() : 0.0;
+    const char *ve = cfg_get("AC_FG_VRR_HZ");
+    double ov = ve && *ve ? strtod(ve, NULL) : 0.0;
+    const char *pm = gfx_window_present_mode();
+    int use_cap = !in_cutscene && m >= 2 &&
+                  (!strcmp(pm, "fifo") || (ov > 0.0 && !strcmp(pm, "immediate")));
+    double hz = use_cap ? gfx_window_refresh_hz() : 0.0;
     if (hz > 0.0) {
-        double h_eff = vrr_eff_hz(hz);
+        double h_eff = (ov >= 60.0 && ov < hz) ? ov : vrr_eff_hz(hz);
         double base_fps = h_eff / (double)m;
         double floor_fps = base_ns > 25000000ull ? 28.0 : 30.0;
         if (base_fps >= floor_fps) {

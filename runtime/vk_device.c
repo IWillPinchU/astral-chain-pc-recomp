@@ -13,6 +13,9 @@
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#endif
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_dlssg.h"
@@ -76,6 +79,16 @@ static void mesa_cache_beside_exe(void) {
     plat_setenv("MESA_SHADER_CACHE_DIR", dir);
 }
 
+static int g_has_surf_caps2;
+static int g_has_fse;
+int vk_has_fse(void) { return g_has_fse; }
+#ifdef _WIN32
+static int fse_wanted(void) {
+    const char *e = cfg_get("AC_VK_FSE");
+    return e && *e && strcmp(e, "0") && strcmp(e, "off");
+}
+#endif
+
 static int create_instance(void) {
     mesa_cache_beside_exe();
     const char *ext[24];
@@ -95,6 +108,13 @@ static int create_instance(void) {
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     vk_xess_instance_exts(ext, &n_ext, 24);
+    g_has_surf_caps2 = 0;
+#ifdef _WIN32
+    if (fse_wanted() && instance_ext_present(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+        g_has_surf_caps2 = 1;
+        ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+    }
+#endif
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Astral Chain Recomp",
                              .pEngineName = "Astral Chain Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -234,6 +254,7 @@ typedef struct {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mut;   // XeSS (vk_xess.c) only
     VkPhysicalDevicePresentIdFeaturesKHR pid;               // Reflex (vk_lowlat.c) only
+    VkPhysicalDevicePresentWaitFeaturesKHR pwait;           // hardware scanout trace (gfx_present.c)
     VkPhysicalDeviceAntiLagFeaturesAMD antilag;             // Anti-Lag 2 (vk_lowlat.c) only
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd;   // FSR 4 (vk_fsr4.c) only
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop;         // FSR 4's FP8 model only
@@ -248,10 +269,14 @@ static VkQueue g_oob_queue;
 VkQueue vk_oob_present_queue(void) { return g_oob_queue; }
 static VkQueue g_present_queue;
 VkQueue vk_present_queue(void) { return g_present_queue; }
+static uint32_t g_present_family = UINT32_MAX;
+uint32_t vk_present_family(void) { return g_present_family == UINT32_MAX ? g_vk.gfx_family : g_present_family; }
 // The device has NVIDIA Reflex's extensions, enabled or not (vk_lowlat.c: frame generation switched on later waits for
 // the restart that brings Reflex only where Reflex could come)
 static int g_reflex_possible;
 int vk_reflex_possible(void) { return g_reflex_possible; }
+static int g_has_present_wait;
+int vk_has_present_wait(void) { return g_has_present_wait; }
 
 static int create_device(void) {
     uint32_t ne = 0;
@@ -346,18 +371,42 @@ static int create_device(void) {
     // where the driver has it, else Anti-Lag 2. Reflex
     // needs present IDs (VK_KHR_present_id) and timeline semaphores (required above); its extension has no feature.
     g_reflex_possible = has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    g_has_present_wait = 0;
+    int has_pid_ext = 0;
     if (vk_lowlat_wants_reflex() && has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
         has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
         g_vk.has_nv_low_latency2 = 1;
+        has_pid_ext = 1;
         ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
         ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
         CHAIN(pid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+        if (has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+            g_has_present_wait = 1;
+            ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+            CHAIN(pwait, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
+        }
     } else if (vk_lowlat_wants_antilag() && has_ext(ep, ne, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
         g_vk.has_amd_anti_lag = 1;
         ext[n_ext++] = VK_AMD_ANTI_LAG_EXTENSION_NAME;
         CHAIN(antilag, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD);
     }
+    if (!has_pid_ext && (rt_trace & RT_TRACE_PRESENT) &&
+        has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+        g_has_present_wait = 1;
+        ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+        CHAIN(pid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+        CHAIN(pwait, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
+    }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
+    g_has_fse = 0;
+#ifdef _WIN32
+    if (g_has_surf_caps2 && fse_wanted() && has_ext(ep, ne, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) {
+        g_has_fse = 1;
+        ext[n_ext++] = VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+    }
+#endif
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
         ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -394,6 +443,7 @@ static int create_device(void) {
     if (miss) { rt_log("vk: required feature missing on %s: %s", g_vk.props.deviceName, miss); free(c); return 0; }
     if (!c->fault.deviceFault) g_vk.has_device_fault = 0;   // vkGetDeviceFaultInfoEXT needs the feature, not just the extension
     if (g_vk.has_nv_low_latency2 && !c->pid.presentId) g_vk.has_nv_low_latency2 = 0;   // the extension alone is not enough
+    if (g_has_present_wait && (!c->pwait.presentWait || !c->pid.presentId)) g_has_present_wait = 0;
     if (g_vk.has_amd_anti_lag && !c->antilag.antiLag) g_vk.has_amd_anti_lag = 0;
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
     if (vk_fsr4_wanted())
@@ -415,12 +465,14 @@ static int create_device(void) {
                has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && c->lr.dynamicRenderingLocalRead);
     }
 
-    // Frame generation with NVIDIA Reflex (vk_dlssg.c, vk_lowlat.c): a second queue of the graphics family, which
-    // presents the generated frames as an out-of-band queue, so Reflex's latency tracking sees the game's frames only.
-    // A dedicated in-band present queue (without 3D submits) keeps real frames from serialising behind Frame N+1's
-    // 3D draws on gfx_queue.
-    float prio[3] = {1.0f, 1.0f, 1.0f};
-    uint32_t max_q = 1;
+    // Frame generation with NVIDIA Reflex (vk_dlssg.c, vk_lowlat.c): a queue that presents generated frames out of
+    // band so Reflex's latency tracking sees the game's frames only, plus a dedicated in-band present queue for real
+    // frames. Prefer a non-graphics presentable queue family (e.g. async compute) so vkQueuePresentKHR does not contend
+    // with Frame N+1's 3D submits on the graphics engine; fall back to extra queues on gfx_family when unavailable.
+    int want_oob = g_vk.has_nv_low_latency2;
+    const char *pf_cfg = cfg_get("AC_VK_PRESENT_FAMILY");
+    int allow_async_pres = !(pf_cfg && !strcmp(pf_cfg, "gfx"));
+    uint32_t max_q = 1, async_pf = UINT32_MAX, async_flags = 0;
     {
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, NULL);
@@ -428,22 +480,50 @@ static int create_device(void) {
         if (qf) {
             vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, qf);
             if (g_vk.gfx_family < nf && qf[g_vk.gfx_family].queueCount >= 1) max_q = qf[g_vk.gfx_family].queueCount;
+            uint32_t need_pres = want_oob ? 2u : 1u;
+            for (uint32_t i = 0; allow_async_pres && i < nf; i++) {
+                if (i == g_vk.gfx_family || i == g_vk.xfer_family) continue;
+                if (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) continue;
+                if (qf[i].queueCount < need_pres) continue;
+                if (!gfx_window_vk_presentable(g_vk.instance, g_vk.phys, i)) continue;
+                async_pf = i;
+                async_flags = qf[i].queueFlags;
+                break;
+            }
             free(qf);
         }
     }
-    int want_oob = vk_dlssg_set_at_start() && g_vk.has_nv_low_latency2;
     int oob_idx = -1, pres_idx = -1;
     uint32_t ngfx = 1;
-    if (want_oob && max_q >= ngfx + 1) oob_idx = (int)ngfx++;
-    if (max_q >= ngfx + 1) pres_idx = (int)ngfx++;
-    VkDeviceQueueCreateInfo qi[2] = {
-        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = ngfx,
-         .pQueuePriorities = prio}};
-    uint32_t nqi = 1;
+    float prio[3] = {0.5f, 1.0f, 1.0f};
+    float pres_prio[2] = {1.0f, 1.0f};
+    float xfer_prio = 0.5f;
+    VkDeviceQueueCreateInfo qi[3];
+    uint32_t nqi = 0;
+    if (async_pf != UINT32_MAX) {
+        g_present_family = async_pf;
+        oob_idx = want_oob ? 0 : -1;
+        pres_idx = want_oob ? 1 : 0;
+        uint32_t npres = want_oob ? 2u : 1u;
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_vk.gfx_family, .queueCount = 1,
+                                              .pQueuePriorities = &prio[0]};
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_present_family, .queueCount = npres,
+                                              .pQueuePriorities = pres_prio};
+    } else {
+        g_present_family = g_vk.gfx_family;
+        if (want_oob && max_q >= ngfx + 1) oob_idx = (int)ngfx++;
+        if (max_q >= ngfx + 1) pres_idx = (int)ngfx++;
+        if (ngfx == 1) prio[0] = 1.0f;
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_vk.gfx_family, .queueCount = ngfx,
+                                              .pQueuePriorities = prio};
+    }
     if (g_vk.xfer_family != g_vk.gfx_family) {
-        qi[1] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                          .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = prio};
-        nqi = 2;
+        qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                              .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1,
+                                              .pQueuePriorities = &xfer_prio};
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
@@ -453,11 +533,17 @@ static int create_device(void) {
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     g_oob_queue = VK_NULL_HANDLE;
     g_present_queue = VK_NULL_HANDLE;
-    if (oob_idx >= 0) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, (uint32_t)oob_idx, &g_oob_queue);
-    if (pres_idx >= 0) {
-        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, (uint32_t)pres_idx, &g_present_queue);
-        rt_log("vk: dedicated in-band present queue on graphics family %u (queue %d)", g_vk.gfx_family, pres_idx);
+    if (oob_idx >= 0) vkGetDeviceQueue(g_vk.device, g_present_family, (uint32_t)oob_idx, &g_oob_queue);
+    if (pres_idx >= 0) vkGetDeviceQueue(g_vk.device, g_present_family, (uint32_t)pres_idx, &g_present_queue);
+    if (g_present_family != g_vk.gfx_family) {
+        rt_log("vk: async present queues on non-graphics family %u (flags %#x, oob=%d, pres=%d)",
+               g_present_family, async_flags, oob_idx, pres_idx);
+    } else if (pres_idx >= 0) {
+        rt_log("vk: dedicated in-band present queue on graphics family %u (queue %d; prio gfx=%.1f pres=1.0)",
+               g_vk.gfx_family, pres_idx, prio[0]);
     }
+    if (g_has_present_wait) rt_log("vk: VK_KHR_present_wait enabled");
+    if (g_has_fse) rt_log("vk: VK_EXT_full_screen_exclusive enabled (AC_VK_FSE=%s)", cfg_get("AC_VK_FSE"));
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
 
@@ -495,6 +581,10 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     g_oob_queue = VK_NULL_HANDLE;
     g_present_queue = VK_NULL_HANDLE;
+    g_present_family = UINT32_MAX;
+    g_has_present_wait = 0;
+    g_has_surf_caps2 = 0;
+    g_has_fse = 0;
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();

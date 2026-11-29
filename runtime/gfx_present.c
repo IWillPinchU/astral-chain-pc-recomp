@@ -16,17 +16,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "cfg.h"
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
+#include "host.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlssg.h"
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#include "input_win.h"
+#endif
 
 // Blits in flight, each with its command buffer, fence and acquire semaphore: 2, or 8 while frame generation
 // (vk_dlssg.c) is set, since it presents up to four pictures per game frame: with 2, every other blit waited for the
@@ -60,8 +68,34 @@ void gfx_window_mark_dirty(void) { plat_xchg32(&g_dirty, 1); }
 // line carries the local wall time, the only one in the log: when a GPU hang takes the whole system down, the log ends
 // without an error, and this time set against the driver's entry in the Windows event log (nvlddmkm 153, Display 4101)
 // tells whether an alt-tab or an overlay came before the hang or followed it.
+#ifdef _WIN32
+static int g_fse_acquired;
+static int g_fse_app_failed;
+static PFN_vkAcquireFullScreenExclusiveModeEXT p_acq_fse;
+static PFN_vkReleaseFullScreenExclusiveModeEXT p_rel_fse;
+
+// 0 = off, 1 = ALLOWED_EXT ("1"/"allowed"), 2 = APPLICATION_CONTROLLED_EXT ("exclusive"/"app")
+static int fse_mode_cfg(void) {
+    if (!vk_has_fse()) return 0;
+    const char *e = cfg_get("AC_VK_FSE");
+    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) return 0;
+    if (!strcmp(e, "exclusive") || !strcmp(e, "app")) return 2;
+    return 1;
+}
+
+static void fse_release_sc(VkDevice dev, VkSwapchainKHR sc) {
+    if (g_fse_acquired && sc && p_rel_fse) {
+        p_rel_fse(dev, sc);
+        g_fse_acquired = 0;
+    }
+}
+#endif
+
 void gfx_window_focus_changed(int in) {
     plat_xchg32(&g_focused, in);
+#ifdef _WIN32
+    if (in) g_fse_app_failed = 0;
+#endif
     oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
     plat_inc32(&g_focus_msgs);
     if (in && (gfx_cfg_fullscreen() || vk_dlssg_scene_wanted())) plat_xchg32(&g_dirty, 1);
@@ -159,10 +193,12 @@ static VmaAllocation g_cap_alloc;
 static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
-typedef struct { uint32_t idx; uint64_t lid; int oob; } FlipSlot;
+typedef struct { uint32_t idx; uint64_t lid, tag; int oob; } FlipSlot;
 static FlipSlot g_flip_q[FRAMES];         // FIFO of deferred blits waiting for vk_present_flip
-static int g_flip_head, g_flip_n;
+static int g_flip_head, g_flip_n, g_pres_q_ok;
+static PlatMutex g_flip_lock = PLAT_MUTEX_INIT;
 static uint64_t g_blit_lid;               // the low-latency frame (vk_lowlat.c) of the next blit
+static uint64_t g_blit_tag;               // tag matched by vk_present_flip_tag (0 = untagged)
 static int g_blit_oob;                    // the same for the out-of-band queue (vk_present_fg)
 static int g_blit_more;                   // the next blit shows a further picture of a game frame (vk_present_fg)
 
@@ -304,33 +340,131 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
-// Queues the present of the oldest deferred blit waiting in g_flip_q (g_pl held). A swapchain rebuild and a non-
-// deferred present flush all queued blits first; the device release drops them.
-static void flip_one_locked(void) {
+// ---- hardware scanout observer (AC_TRACE=present + VK_KHR_present_wait; zero overhead when trace is off)
+#define HW_OBS_CAP 64
+typedef struct {
+    VkSwapchainKHR sc;
+    uint64_t pid, cpu_ns, gen;
+    int oob;
+} HwObsItem;
+static PlatMutex hw_lock = PLAT_MUTEX_INIT;
+static PlatCond hw_cv = PLAT_COND_INIT;
+static PlatCond hw_drain_cv = PLAT_COND_INIT;
+static HwObsItem hw_q[HW_OBS_CAP];
+static int hw_head, hw_n, hw_started, hw_in_wait;
+static uint64_t hw_gen = 1, g_obs_pid;
+static PFN_vkWaitForPresentKHR p_wait_present;
+
+static void hw_obs_main(void *arg) {
+    (void)arg;
+    VkDevice dev = vk_ctx()->device;
+    uint64_t prev_cpu = 0, prev_hw = 0, last_gen = 0;
+    plat_mutex_lock(&hw_lock);
+    for (;;) {
+        while (!hw_n) plat_cond_wait(&hw_cv, &hw_lock);
+        HwObsItem it = hw_q[hw_head];
+        hw_head = (hw_head + 1) % HW_OBS_CAP;
+        hw_n--;
+        if (it.gen != hw_gen || !it.sc) {
+            prev_cpu = prev_hw = 0;
+            continue;
+        }
+        hw_in_wait = 1;
+        plat_mutex_unlock(&hw_lock);
+        VkResult wr = p_wait_present(dev, it.sc, it.pid, 100000000ull);
+        uint64_t hw_ns = kern_now_ns();
+        plat_mutex_lock(&hw_lock);
+        hw_in_wait = 0;
+        plat_cond_broadcast(&hw_drain_cv);
+        if (it.gen != hw_gen) {
+            prev_cpu = prev_hw = 0;
+            continue;
+        }
+        if (it.gen != last_gen) { prev_cpu = prev_hw = 0; last_gen = it.gen; }
+        rt_log("hw-scanout: %s pid=%llu cpu_dt=%.2f hw_dt=%.2f lag=%.2f ok=%d", it.oob ? "gen" : "real",
+               (unsigned long long)it.pid, prev_cpu ? (it.cpu_ns - prev_cpu) / 1e6 : 0.0,
+               prev_hw ? (hw_ns - prev_hw) / 1e6 : 0.0, hw_ns > it.cpu_ns ? (hw_ns - it.cpu_ns) / 1e6 : 0.0,
+               wr == VK_SUCCESS);
+        if (wr == VK_SUCCESS) {
+            prev_cpu = it.cpu_ns;
+            prev_hw = hw_ns;
+        } else {
+            prev_cpu = prev_hw = 0;
+        }
+    }
+}
+
+static void hw_obs_push(VkSwapchainKHR sc, uint64_t pid, uint64_t cpu_ns, int oob) {
+    if (!(rt_trace & RT_TRACE_PRESENT) || !pid || !sc || !vk_has_present_wait()) return;
+    plat_mutex_lock(&hw_lock);
+    if (!hw_started) {
+        p_wait_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(vk_ctx()->device, "vkWaitForPresentKHR");
+        if (p_wait_present && plat_thread_spawn(hw_obs_main, NULL, "vk hw scanout", 0)) hw_started = 1;
+        else { plat_mutex_unlock(&hw_lock); return; }
+    }
+    if (hw_n < HW_OBS_CAP) {
+        hw_q[(hw_head + hw_n) % HW_OBS_CAP] = (HwObsItem){sc, pid, cpu_ns, hw_gen, oob};
+        hw_n++;
+        plat_cond_signal(&hw_cv);
+    }
+    plat_mutex_unlock(&hw_lock);
+}
+
+static void hw_obs_drain(void) {
+    plat_mutex_lock(&hw_lock);
+    hw_gen++;
+    hw_head = hw_n = 0;
+    while (hw_in_wait) plat_cond_wait(&hw_drain_cv, &hw_lock);
+    plat_mutex_unlock(&hw_lock);
+}
+
+// Queues the present of the oldest deferred blit waiting in g_flip_q (g_flip_lock held; never takes g_pl).
+// A swapchain rebuild and a non-deferred present flush all queued blits first; the device release drops them.
+static void flip_one_locked(uint64_t tag) {
     if (!g_flip_n) return;
+    if (tag && g_flip_q[g_flip_head].tag != tag) return;
     FlipSlot s = g_flip_q[g_flip_head];
     g_flip_head = (g_flip_head + 1) % FRAMES;
     g_flip_n--;
     if (!g_sc) return;
+    static int no_oob = -1;
+    if (no_oob < 0) {
+        const char *e = cfg_get("AC_FG_NO_OOB");
+        no_oob = e && !strcmp(e, "1");
+    }
+    int use_oob = s.oob && !no_oob;
     VkPresentIdKHR pid_info;
-    uint64_t pid;
+    uint64_t pid = 0;
+    const void *pnext = vk_lowlat_flip_begin(s.lid, use_oob, &pid_info, &pid);   // Reflex: the frame's present ID
+    if (!pnext && (rt_trace & RT_TRACE_PRESENT) && vk_has_present_wait()) {
+        pid = ++g_obs_pid;
+        pid_info = (VkPresentIdKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &pid};
+        pnext = &pid_info;
+    }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                           .pNext = vk_lowlat_flip_begin(s.lid, &pid_info, &pid),   // Reflex: the frame's present ID
+                           .pNext = pnext,
                            .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[s.idx], .swapchainCount = 1,
                            .pSwapchains = &g_sc, .pImageIndices = &s.idx};
     // Generated frames go on the out-of-band queue; real frames go on the dedicated in-band present queue when
-    // available so vkQueuePresentKHR does not wait in WDDM/GPU FIFO order behind Frame N+1's 3D draws on gfx_queue.
-    VkQueue pq = s.oob ? vk_oob_present_queue() : vk_present_queue();
+    // available (preferring a non-graphics present family so vkQueuePresentKHR avoids Frame N+1's 3D draws on gfx_queue).
+    VkQueue pq = g_pres_q_ok ? (use_oob ? vk_oob_present_queue() : vk_present_queue()) : VK_NULL_HANDLE;
     if (!pq) vk_queue_lock();
     VkResult r = vkQueuePresentKHR(pq ? pq : vk_ctx()->gfx_queue, &pi);
     if (!pq) vk_queue_unlock();
-    vk_lowlat_flip_end(s.lid, pid);
+    vk_lowlat_flip_end(s.lid, use_oob, pid);
+    if ((rt_trace & RT_TRACE_PRESENT) && pid && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+        hw_obs_push(g_sc, pid, kern_now_ns(), s.oob);
     vk_device_fault_report(r);
+#ifdef _WIN32
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
+        plat_xchg32(&g_dirty, 1);
+#else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+#endif
 }
 
 static void flip_all_locked(void) {
-    while (g_flip_n) flip_one_locked();
+    while (g_flip_n) flip_one_locked(0);
 }
 
 static void free_capture(void) {
@@ -344,7 +478,9 @@ static void free_capture(void) {
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
 static int create_swapchain(void) {
+    plat_mutex_lock(&g_flip_lock);
     flip_all_locked();   // the acquired images go out before their swapchain is replaced
+    plat_mutex_unlock(&g_flip_lock);
     VkCtx *c = vk_ctx();
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
@@ -367,30 +503,74 @@ static int create_swapchain(void) {
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     uint32_t count = caps.minImageCount + 1;
-    // frame generation (vk_dlssg.c): its pictures go out a few milliseconds apart, and up to a full set may be queued
-    // on the GPU before flipping, so leave headroom for in-flight blits
-    if (vk_dlssg_scene_wanted()) count += 4;
+    // frame generation (vk_dlssg.c): its pictures go out a few milliseconds apart, and up to a full set plus one
+    // pipelined set may be queued before flipping, so leave headroom for in-flight blits
+    if (vk_dlssg_scene_wanted()) count += 5;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
+    uint32_t pf = vk_present_family();
+    int use_async_pf = 0;
+    if (pf != c->gfx_family) {
+        VkBool32 sup = VK_FALSE;
+        if (vkGetPhysicalDeviceSurfaceSupportKHR(c->phys, pf, g_surface, &sup) == VK_SUCCESS && sup)
+            use_async_pf = 1;
+        else
+            rt_log("gfx: async present family %u does not support surface; using graphics family %u", pf, c->gfx_family);
+    }
+    uint32_t sc_qf[2] = {c->gfx_family, pf};
+
+    plat_mutex_lock(&g_flip_lock);
     vk_queue_lock();
     vkDeviceWaitIdle(c->device);
+    flip_all_locked();
     VkSwapchainKHR old = g_sc;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
+        .imageSharingMode = use_async_pf ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = use_async_pf ? 2u : 0u,
+        .pQueueFamilyIndices = use_async_pf ? sc_qf : NULL,
+        .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainLatencyCreateInfoNV lat;
     vk_lowlat_swapchain_info(&lat, &ci);   // Reflex: the swapchain takes part in the driver's latency sleep
+#ifdef _WIN32
+    int fse_cfg = fse_mode_cfg(), fse_want_acq = 0, fse_fallback = 0;
+    VkSurfaceFullScreenExclusiveInfoEXT fse_info = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT};
+    VkSurfaceFullScreenExclusiveWin32InfoEXT fse_win32 = {
+        .sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT};
+    if (fse_cfg) {
+        HWND hwnd = gfx_window_handle();
+        int wnd_fs = hwnd && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_OVERLAPPEDWINDOW);
+        int app_ctrl = fse_cfg == 2 && !g_fse_app_failed && wnd_fs && plat_cas32(&g_focused, 0, 0);
+        fse_info.pNext = (void *)ci.pNext;
+        fse_info.fullScreenExclusive = app_ctrl ? VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT
+                                                : VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+        ci.pNext = &fse_info;
+        if (app_ctrl) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (mon) {
+                fse_win32.pNext = ci.pNext;
+                fse_win32.hmonitor = mon;
+                ci.pNext = &fse_win32;
+                fse_want_acq = 1;
+            } else {
+                fse_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+            }
+        }
+    }
+    if (old && g_fse_acquired) fse_release_sc(c->device, old);
+#endif
     VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         g_sc = old;
         vk_queue_unlock();
+        plat_mutex_unlock(&g_flip_lock);
         return 0;
     }
     for (uint32_t i = 0; i < g_sc_n; i++) {
@@ -399,8 +579,39 @@ static int create_swapchain(void) {
         g_sc_view[i] = VK_NULL_HANDLE;
     }
     vk_lowlat_swapchain(g_sc);   // before the old one goes: the markers name the new one from here on
-    if (old) vkDestroySwapchainKHR(c->device, old, NULL);
+    if (old) {
+        hw_obs_drain();
+        vkDestroySwapchainKHR(c->device, old, NULL);
+    }
+#ifdef _WIN32
+    if (fse_cfg) {
+        if (fse_want_acq) {
+            if (!p_acq_fse)
+                p_acq_fse = (PFN_vkAcquireFullScreenExclusiveModeEXT)vkGetDeviceProcAddr(
+                    c->device, "vkAcquireFullScreenExclusiveModeEXT");
+            if (!p_rel_fse)
+                p_rel_fse = (PFN_vkReleaseFullScreenExclusiveModeEXT)vkGetDeviceProcAddr(
+                    c->device, "vkReleaseFullScreenExclusiveModeEXT");
+            VkResult fr = p_acq_fse ? p_acq_fse(c->device, g_sc) : VK_ERROR_EXTENSION_NOT_PRESENT;
+            g_fse_acquired = (fr == VK_SUCCESS);
+            rt_log("gfx: FSE mode=exclusive acquire=%d (ok=%d)", (int)fr, g_fse_acquired);
+            if (!g_fse_acquired) {
+                g_fse_app_failed = 1;
+                fse_fallback = 1;
+            }
+        } else {
+            rt_log("gfx: FSE mode=allowed (AC_VK_FSE=%s)", cfg_get("AC_VK_FSE"));
+        }
+    }
+#endif
     g_sc_fmt = sf.format;
+    g_pres_q_ok = (pf == c->gfx_family) || use_async_pf;
+    g_obs_pid = 0;
+    static int logged_sharing;
+    if (use_async_pf && !logged_sharing) {
+        logged_sharing = 1;
+        rt_log("gfx: swapchain sharing=concurrent (gfx=%u, pres=%u)", c->gfx_family, pf);
+    }
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
@@ -424,7 +635,12 @@ static int create_swapchain(void) {
     }
     free_capture();
     vk_queue_unlock();
+    plat_mutex_unlock(&g_flip_lock);
+#ifdef _WIN32
+    plat_xchg32(&g_dirty, fse_fallback ? 1 : 0);
+#else
     plat_xchg32(&g_dirty, 0);
+#endif
     return 1;
 }
 
@@ -654,7 +870,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (plat_cas32(&g_closing, 0, 0)) goto out;
+    plat_mutex_lock(&g_flip_lock);
     if (!defer || g_flip_n >= FRAMES) flip_all_locked();
+    plat_mutex_unlock(&g_flip_lock);
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
@@ -667,7 +885,11 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
     uint32_t idx = 0;
     VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+#ifdef _WIN32
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
+#else
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+#endif
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
         r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
@@ -818,11 +1040,14 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
-        g_flip_q[(g_flip_head + g_flip_n) % FRAMES] = (FlipSlot){idx, g_blit_lid, g_blit_oob};
+        plat_mutex_lock(&g_flip_lock);
+        g_flip_q[(g_flip_head + g_flip_n) % FRAMES] = (FlipSlot){idx, g_blit_lid, g_blit_tag, g_blit_oob};
         g_flip_n++;
+        if (!defer) flip_one_locked(0);
+        plat_mutex_unlock(&g_flip_lock);
         g_blit_lid = 0;
+        g_blit_tag = 0;
         g_blit_oob = g_blit_more = 0;
-        if (!defer) flip_one_locked();
     } else {
         vk_device_fault_report(r);
         rt_log("gfx: present submit failed (%d)", (int)r);
@@ -839,6 +1064,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     }
 out:
     g_blit_lid = 0;
+    g_blit_tag = 0;
     g_blit_oob = g_blit_more = 0;
     plat_rmutex_unlock(&g_pl);
 }
@@ -851,10 +1077,26 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
     present_image(src, layout, fmt, w, h, crop, 1);
 }
 
-void vk_present_flip(void) {
+void vk_present_set_tag(uint64_t tag) {
     plat_rmutex_lock(&g_pl);
-    if (!plat_cas32(&g_closing, 0, 0)) flip_one_locked();
+    g_blit_tag = tag;
     plat_rmutex_unlock(&g_pl);
+}
+
+void vk_present_flip_tag(uint64_t tag) {
+    if (plat_cas32(&g_closing, 0, 0)) return;
+    plat_mutex_lock(&g_flip_lock);
+    if (!plat_cas32(&g_closing, 0, 0)) flip_one_locked(tag);
+    plat_mutex_unlock(&g_flip_lock);
+}
+
+void vk_present_flip(void) { vk_present_flip_tag(0); }
+
+int vk_present_queued_flips(void) {
+    plat_mutex_lock(&g_flip_lock);
+    int n = g_flip_n;
+    plat_mutex_unlock(&g_flip_lock);
+    return n;
 }
 
 uint32_t vk_present_swapchain_images(void) {
@@ -887,28 +1129,36 @@ void gfx_window_resize(int cw, int chh) {
 }
 
 static void destroy_swapchain_locked(VkCtx *c) {
+    hw_obs_drain();
     for (uint32_t i = 0; i < g_sc_n; i++) {
         vkDestroySemaphore(c->device, g_render_done[i], NULL);
         if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
         g_sc_view[i] = VK_NULL_HANDLE;
     }
     vk_lowlat_swapchain(VK_NULL_HANDLE);
+#ifdef _WIN32
+    fse_release_sc(c->device, g_sc);
+#endif
     if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
     if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
     g_sc = VK_NULL_HANDLE;
     g_surface = VK_NULL_HANDLE;
     g_sc_n = 0;
+    g_pres_q_ok = 0;
+    g_obs_pid = 0;
 }
 
 static void release_swapchain_on_close(void) {
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (c && g_started && g_sc) {
+        plat_mutex_lock(&g_flip_lock);
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
         g_flip_head = g_flip_n = 0;
         destroy_swapchain_locked(c);
+        plat_mutex_unlock(&g_flip_lock);
     }
     plat_rmutex_unlock(&g_pl);
 }
@@ -918,6 +1168,7 @@ void gfx_window_release_vk(void) {
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
+        plat_mutex_lock(&g_flip_lock);
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
         vk_queue_unlock();
@@ -936,6 +1187,13 @@ void gfx_window_release_vk(void) {
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         destroy_swapchain_locked(c);
+        plat_mutex_unlock(&g_flip_lock);
+#ifdef _WIN32
+        p_acq_fse = NULL;
+        p_rel_fse = NULL;
+        g_fse_acquired = 0;
+        g_fse_app_failed = 0;
+#endif
         g_pool = VK_NULL_HANDLE;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }

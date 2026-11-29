@@ -122,8 +122,14 @@ void vk_present_pre_record(VkImage (*fn)(VkCommandBuffer cb, VkImage src, unsign
 // tracking. more: the blit shows a further picture of a game frame whose first was already shown, so the performance
 // overlay counts it among the pictures shown but not among the game's frames.
 void vk_present_fg(int oob, int more);
-VkQueue vk_oob_present_queue(void);   // vk_device.c: a second graphics queue for those presents, or VK_NULL_HANDLE
-VkQueue vk_present_queue(void);       // vk_device.c: dedicated in-band present queue (no 3D submits), or VK_NULL_HANDLE
+void vk_present_set_tag(uint64_t tag);   // next vk_present_blit's FlipSlot tag (0 = untagged)
+void vk_present_flip_tag(uint64_t tag);  // flip oldest queued blit only if its tag matches (0 = any)
+int vk_present_queued_flips(void);       // count of deferred blits currently waiting in g_flip_q
+VkQueue vk_oob_present_queue(void);   // vk_device.c: dedicated present queue for generated frames (async present family or gfx), or VK_NULL_HANDLE
+VkQueue vk_present_queue(void);       // vk_device.c: dedicated in-band present queue (async present family or gfx), or VK_NULL_HANDLE
+uint32_t vk_present_family(void);     // vk_device.c: queue family owning vk_present_queue/vk_oob_present_queue
+int vk_has_present_wait(void);        // vk_device.c: VK_KHR_present_wait enabled alongside VK_KHR_present_id
+int vk_has_fse(void);                 // vk_device.c: VK_EXT_full_screen_exclusive enabled (Win32, AC_VK_FSE)
 int vk_reflex_possible(void);         // vk_device.c: the device offers VK_NV_low_latency2 and VK_KHR_present_id
 int vk_lowlat_fg_ok(void);            // vk_lowlat.c: Reflex is up and was told about that queue (or cannot be had)
 void vk_lowlat_fg_unavailable(void);  // vk_lowlat.c: Reflex, on for frame generation alone, goes off again
@@ -202,8 +208,8 @@ void vk_lowlat_submit_done(const VkLatencySubmissionPresentIdNV *s, int recorded
 // is destroyed; VK_NULL_HANDLE when it goes away), and around vkQueuePresentKHR of frame id (0 for none).
 void vk_lowlat_swapchain_info(VkSwapchainLatencyCreateInfoNV *li, VkSwapchainCreateInfoKHR *ci);
 void vk_lowlat_swapchain(VkSwapchainKHR sc);
-const void *vk_lowlat_flip_begin(uint64_t id, VkPresentIdKHR *pi, uint64_t *pid);
-void vk_lowlat_flip_end(uint64_t id, uint64_t pid);
+const void *vk_lowlat_flip_begin(uint64_t id, int oob, VkPresentIdKHR *pi, uint64_t *pid);
+void vk_lowlat_flip_end(uint64_t id, int oob, uint64_t pid);
 // Every submission to ctx->gfx_queue (and xfer_queue when shared) takes this lock; vk_present_image and the swapchain
 // rebuild do. Recursive.
 void vk_queue_lock(void);

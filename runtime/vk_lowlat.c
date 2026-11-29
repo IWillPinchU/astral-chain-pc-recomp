@@ -20,11 +20,10 @@
 //
 // AC_LOW_LATENCY_BACKEND=auto|reflex|antilag|builtin (not in the menu) narrows the choice, for tests.
 //
-// Frame generation (vk_dlssg.c) set at start takes NVIDIA Reflex with it whatever AC_LOW_LATENCY says, as NVIDIA asks of
-// DLSS Frame Generation: the game's frames are shown behind the generated ones, and Reflex takes back what it can of
-// that delay (16-18 ms from the pad read to the present with it at 4x, 46 ms without: docs/architecture.md). The
-// setting stays as the player left it and the menu's Low latency row says what runs; where frame generation turns out
-// not to be offered, Reflex goes off again before the first frame (vk_lowlat_fg_unavailable).
+// Low latency (AC_LOW_LATENCY = off|on|boost) is followed strictly: Reflex is enabled only when AC_LOW_LATENCY
+// is on or boost (takes effect on restart), and when frame generation runs alongside it, generated frames present
+// from an out-of-band queue so Reflex latency tracking sees the game's frames only. With AC_LOW_LATENCY=off,
+// frame generation runs directly without forcing Reflex.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +60,7 @@ static int backend_allowed(int b) {
            (b == LL_BUILTIN && !strcmp(e, "builtin"));
 }
 int vk_lowlat_wants_reflex(void) {
-    return (vk_lowlat_mode() > 0 || vk_dlssg_set_at_start()) && backend_allowed(LL_REFLEX);
+    return vk_lowlat_mode() > 0 && backend_allowed(LL_REFLEX);
 }
 int vk_lowlat_wants_antilag(void) { return vk_lowlat_mode() > 0 && backend_allowed(LL_ANTILAG); }
 
@@ -70,6 +69,9 @@ int vk_lowlat_backend(void) { return g_backend; }
 
 // ---- the frames
 #define FR_N 128
+// Stride between consecutive game-frame IDs so up to 5 FG subframes + margin can take intermediate Vulkan presentIDs
+// without overtaking the next game frame's ID (which would desynchronise Reflex per-frame latency attribution).
+#define PID_STRIDE 8ull
 typedef struct {
     uint64_t id;
     uint64_t start;      // the frame's start: its window texture acquired, after any sleep
@@ -93,7 +95,7 @@ static _Thread_local uint64_t t_present_id;   // lowlat_present -> the back end'
 static _Thread_local uint64_t t_submit;       // the frame whose work this thread submits; 0: the game's current frame
 
 static FrameRec *rec_of(uint64_t id) {
-    FrameRec *r = &fr[id % FR_N];
+    FrameRec *r = &fr[(id / PID_STRIDE) % FR_N];
     return r->id == id ? r : NULL;
 }
 
@@ -115,12 +117,10 @@ static PFN_vkSetLatencyMarkerNV p_marker;
 static PFN_vkGetLatencyTimingsNV p_timings;
 static PFN_vkAntiLagUpdateAMD p_antilag;
 static int g_oob_ok;                  // Reflex knows the out-of-band present queue (vk_oob_present_queue)
-// Frame generation may run: Reflex is up with the queue its frames are presented from. Both are made at start when
-// frame generation is set then, so one switched on later waits for a restart where Reflex could run. Where it cannot
-// (no VK_NV_low_latency2: AMD, Intel, the Steam Deck; AC_LOW_LATENCY_BACKEND naming another back end) it runs at once.
+// Frame generation may run: whenever Reflex is active it needs its out-of-band queue; when Reflex is off
+// (AC_LOW_LATENCY=off, or non-NVIDIA GPU / forced backend), frame generation runs without it.
 int vk_lowlat_fg_ok(void) {
-    if (g_backend == LL_REFLEX) return g_oob_ok;
-    return vk_dlssg_set_at_start() || !vk_reflex_possible() || !backend_allowed(LL_REFLEX);
+    return g_backend == LL_REFLEX ? g_oob_ok : 1;
 }
 static VkSemaphore g_sem;             // Reflex: the timeline semaphore its sleep signals
 static uint64_t g_sem_val;
@@ -248,7 +248,7 @@ static uint64_t builtin_sleep(uint64_t id) {
     uint64_t margin = g_margin;
     plat_mutex_unlock(&est_lock);
     if (!work) return 0;
-    uint64_t slot = slot0 + (id - slot_id) * period;   // the display slot this frame should get
+    uint64_t slot = slot0 + ((id - slot_id) / PID_STRIDE) * period;   // the display slot this frame should get
     uint64_t now = kern_now_ns();
     if (slot <= now + work + margin) return 0;
     uint64_t until = slot - work - margin;
@@ -370,7 +370,7 @@ static void trace_frame(uint64_t id) {
 // ---- the front end's calls (gfx.h)
 void lowlat_acquire(int image) {
     if (!g_on) return;
-    uint64_t slept = 0, t0 = perf_begin(), id = __atomic_load_n(&g_next, __ATOMIC_RELAXED) + 1;
+    uint64_t slept = 0, t0 = perf_begin(), id = __atomic_load_n(&g_next, __ATOMIC_RELAXED) + PID_STRIDE;
     switch (g_backend) {
     case LL_REFLEX: reflex_sleep(); break;
     case LL_ANTILAG: antilag_update(); break;
@@ -383,10 +383,10 @@ void lowlat_acquire(int image) {
     __atomic_store_n(&g_frame, id, __ATOMIC_RELAXED);
     g_img_id[image & 3] = id;
     g_acquire_tid = plat_thread_id();
-    FrameRec *r = &fr[id % FR_N];
+    FrameRec *r = &fr[(id / PID_STRIDE) % FR_N];
     *r = (FrameRec){.id = id, .start = now, .slept = slept};
     marker(VK_LATENCY_MARKER_SIMULATION_START_NV, id);
-    if (rt_trace & RT_TRACE_LATENCY && id > 16) trace_frame(id - 16);
+    if (rt_trace & RT_TRACE_LATENCY && id > 16 * PID_STRIDE) trace_frame(id - 16 * PID_STRIDE);
 }
 
 void lowlat_input(void) {
@@ -407,7 +407,8 @@ void lowlat_input(void) {
 #define RESUME_ID_MARGIN 8
 void lowlat_resume(void) {
     if (g_backend != LL_REFLEX) return;
-    uint64_t id = __atomic_load_n(&g_last_pid, __ATOMIC_RELAXED) + RESUME_ID_MARGIN;
+    uint64_t last = __atomic_load_n(&g_last_pid, __ATOMIC_RELAXED);
+    uint64_t id = ((last / PID_STRIDE) + 2) * PID_STRIDE;
     if (id > __atomic_load_n(&g_next, __ATOMIC_RELAXED)) __atomic_store_n(&g_next, id, __ATOMIC_RELAXED);
 }
 
@@ -462,20 +463,20 @@ void vk_lowlat_swapchain(VkSwapchainKHR sc) {
 }
 
 // flip_locked (present lock held), around vkQueuePresentKHR. id: the frame of the blit presented, 0 for none.
-const void *vk_lowlat_flip_begin(uint64_t id, VkPresentIdKHR *pi, uint64_t *pid) {
+const void *vk_lowlat_flip_begin(uint64_t id, int oob, VkPresentIdKHR *pi, uint64_t *pid) {
     *pid = 0;
     if (g_backend != LL_REFLEX) return NULL;
     reflex_mode_apply();   // the pacer's period may have changed (a held cutscene)
     *pid = id > g_last_pid ? id : g_last_pid + 1;
     __atomic_store_n(&g_last_pid, *pid, __ATOMIC_RELAXED);
     *pi = (VkPresentIdKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = pid};
-    marker(VK_LATENCY_MARKER_PRESENT_START_NV, *pid);
+    marker(oob ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV : VK_LATENCY_MARKER_PRESENT_START_NV, *pid);
     return pi;
 }
 
-void vk_lowlat_flip_end(uint64_t id, uint64_t pid) {
+void vk_lowlat_flip_end(uint64_t id, int oob, uint64_t pid) {
     if (!g_on) return;
-    if (pid) marker(VK_LATENCY_MARKER_PRESENT_END_NV, pid);
+    if (pid) marker(oob ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV : VK_LATENCY_MARKER_PRESENT_END_NV, pid);
     FrameRec *r = id ? rec_of(id) : NULL;
     if (r) r->present = kern_now_ns();
 }
