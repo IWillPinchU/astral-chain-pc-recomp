@@ -491,8 +491,8 @@ def build_sources(out, profdata):
         sys.exit('generated/shader-answers.bin is missing: record a play session and run '
                  'tools/prepare_shaders.py --recordings')
     shutil.copy2(shader_answers, out / 'data' / 'shader-answers.bin')
-    # The controller button mods' sources (tools/make_prompts_folders.py repacks them into the
-    # romfs-patches-xbox/playstation overlays at install time); the release check skips them by directory name.
+    # The controller button mods' glyph files: only the blocks their authors redrew, which the setup draws into the
+    # player's own ui.pkz (tools/make_prompts_folders.py, installer/steps.py build_prompts).
     copy_tree(ROOT / 'controller-ui', out / 'controller-ui', lambda r: False)
     # The DLCs (docs/dlc.md): XML sources the installer copies next to astralchain.exe; the game builds them into its
     # archives at start, and only with the setting dlc = 1.

@@ -50,6 +50,8 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
   shader-cache/                         the translated shaders, packed into one shader-cache.pack
   shader-prepared.bin                   the variants prepared ahead of play (read at boot to warm the driver)
   shader-prepared-driver.txt            the GPU driver caches that hold them (a start with another one rebuilds it)
+  romfs-patches-xbox/, romfs-patches-playstation/
+                                        the button-prompts overlays (repacked ui.pkz), built by the last step
   lang/*.mo                             the menu's and keyboard's languages (docs/building.md "Texts and translations"),
                                         copied by the last step; a player's own .mo there is read at the next start
   profile/                              saves
@@ -104,8 +106,11 @@ again: it is rebuilt from the 1.0.1 update.
    pipeline once, so the GPU driver's own disk cache holds them. `tools/pack_shader_cache.py` folds the loose files of
    the cache into one `shader-cache.pack`. A driver whose compiler crashes on a variant skips it (the game translates it
    when first needed), reported as a warning.
-6. **Clean up**: delete the temp folder (its run logs move to `build-cache/logs/`), remove the copied Program NCAs, and
-   write `build-cache/rebuild.txt` in the install folder.
+6. **Clean up**: build the button-prompts overlays `romfs-patches-xbox` and `romfs-patches-playstation` from
+   `controller-ui/` (`tools/make_prompts_folders.py`, about 1.5 s) when their fingerprint in `astralchain-install.json`
+   (the tool, the mods' sources, the RomFS hash) changed or an overlay fails its manifest hash, so a release that only
+   changes the tool or the mods reaches the players without a compile; delete the temp folder (its run logs move to
+   `build-cache/logs/`), remove the copied Program NCAs, and write `build-cache/rebuild.txt` in the install folder.
 
 A cancelled or failed setup resumes from the last finished step (`astralchain-install.json`).
 

@@ -406,11 +406,11 @@
 # 0.1.9's xbox_prompts is read as nintendo with prompts = xbox.
 # pad_layout = auto
 # The buttons the game's prompts show: auto (the controller in use: the Xbox or PlayStation mod when built, else
-# Nintendo), nintendo (the game's own), xbox or playstation (the controller button mods, built from emulator mods
-# with tools\make_prompts_folders.py into romfs-patches-xbox and romfs-patches-playstation next to the exe). Each mod
-# is drawn for one layout (a loaded mod forces it: Xbox for the Xbox mod, PlayStation for the PlayStation mod). The
-# PlayStation mod only covers the base and US UI files. Read at start: changing it needs a restart, which the
-# Controls tab offers.
+# Nintendo), nintendo (the game's own), xbox or playstation (the controller button mods, drawn into the game's UI
+# archive by the setup or tools\make_prompts_folders.py: romfs-patches-xbox and romfs-patches-playstation next to the
+# exe). Each mod is drawn for one layout (a loaded mod forces it: Xbox for the Xbox mod, PlayStation for the
+# PlayStation mod). Both cover every game language. Read at start: changing it needs a restart, which the Controls
+# tab offers.
 # prompts = auto
 # Gamepad stick dead zone in percent of full deflection (0 to 50). Raise it for a stick that drifts: inside the circle
 # the stick reads centred, and the rest of its travel is scaled to start there.

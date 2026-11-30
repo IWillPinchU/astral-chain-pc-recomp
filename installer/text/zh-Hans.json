@@ -28,6 +28,7 @@
  "phase.prepare.libraries": "为显卡驱动构建着色器",
  "phase.prepare.pack": "将着色器缓存打包成一个文件",
  "phase.cleanup.ini": "写入 astralchain.ini",
+ "phase.cleanup.prompts": "正在准备按键提示",
  "phase.cleanup.temp": "删除临时文件",
 
  "cli.usage": "命令行无效：{detail}",
@@ -91,7 +92,7 @@
  "warn.data_accepted": "游戏数据与参考转储不一致（大小 {size}）；按你的选择继续。游戏可能无法运行。",
  "warn.version_accepted": "游戏代码与参考转储不一致（{modules}）；按你的选择继续。游戏可能无法运行。",
  "warn.update_accepted": "更新代码与参考的 {version} 转储不一致（{modules}）；按你的选择继续。游戏可能无法运行。",
- "warn.xbox_prompts_failed": "无法准备 Xbox 按键提示（退出代码 {code}）；游戏将继续使用 Switch 按键提示。详情：{log}",
+ "warn.xbox_prompts_failed": "无法准备 Xbox 和 PlayStation 按键提示（退出代码 {code}）；游戏将继续使用 Switch 按键提示。详情：{log}",
  "warn.dlc_failed": "无法复制 DLC 文件夹：{detail}。游戏没有它也能运行；再次运行安装程序即可添加。",
  "warn.lang_failed": "无法复制语言文件：{detail}。菜单将显示为英语；再次运行安装程序即可添加。",
  "warn.shaders_skipped": "显卡驱动在编译部分着色器时崩溃，因此有 {count} 个着色器未被预先准备。游戏会在首次需要时编译它们，驱动在那时也可能崩溃；更新驱动可能会解决。详情：{log}",

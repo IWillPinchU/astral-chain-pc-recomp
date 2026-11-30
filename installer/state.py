@@ -1,6 +1,6 @@
 """astralchain-install.json in the install folder: what built it and which steps finished.
 
-    {"format": 1, "release": "...", "lang": "en-US",
+    {"format": 1, "release": "...", "lang": "en-US", "prompts": "<fingerprint of the button-prompts overlays>",
      "inputs": {"base": {"name", "size", "sha256"}, "update": {...}},
      "steps": {"<step>": {"key": "<input fingerprint>", "release": "...", "finished": "<UTC time>", "seconds": 12.3,
                           ...the step's own fields}}}

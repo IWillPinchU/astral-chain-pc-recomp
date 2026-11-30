@@ -115,11 +115,15 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    `--patches` builds in the frame-rate, resolution and other patch sets, switchable at run time. The link copies
    `SDL3.dll`, `libiconv-2.dll` and `libopus-0.dll` next to the exe.
    For Xbox and PlayStation button prompts (the Controls tab's *Button prompts* row), build the button mods' overlays
-   from the emulator mods with `tools\make_prompts_folders.py` (defaults read `controller-ui\`):
-   they write the two `romfs-patches-*` folders, which `build_game.py` copies next to `astralchain.exe` like
+   with `tools\make_prompts_folders.py` (defaults read `controller-ui\xbox.glyphs` and `playstation.glyphs`, the
+   blocks the mods' authors redrew, and the extracted RomFS): they write the two `romfs-patches-*` folders, which `build_game.py` copies next to `astralchain.exe` like
    `romfs-patches`. The default `prompts = auto` loads the mod of the controller in use at the first run (no
    restart needed); the Controls tab shows and changes it. Each mod is drawn for one gamepad layout (a loaded mod
-   forces it: Xbox for the Xbox mod, PlayStation for the PlayStation mod).
+   forces it: Xbox for the Xbox mod, PlayStation for the PlayStation mod). The glyphs are one texture repeated in
+   `ui_core.dtt` and every `ui_core_<lang>.dtt`, so the tool draws them into all ten and the prompts follow every game
+   language. A new version of a mod comes as an emulator mod: `--make-glyphs <mod> controller-ui\<name>.glyphs` keeps
+   only its redrawn blocks; its `.dtt` files are game archives and stay out of the repository (the tool's header has
+   the details).
 
 6. Prepare the shaders (once per build folder and translator). It reads the variants players met from
    `generated\shader-answers.bin` (recorded in play; `tools\prepare_shaders.py --recordings` turns a recording into it)

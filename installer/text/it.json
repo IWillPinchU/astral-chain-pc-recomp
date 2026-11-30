@@ -28,6 +28,7 @@
  "phase.prepare.libraries": "Compilazione degli shader per il driver grafico",
  "phase.prepare.pack": "Creazione di un unico file per la cache degli shader",
  "phase.cleanup.ini": "Scrittura di astralchain.ini",
+ "phase.cleanup.prompts": "Preparazione delle icone dei pulsanti",
  "phase.cleanup.temp": "Rimozione dei file temporanei",
 
  "cli.usage": "Riga di comando non valida: {detail}",
@@ -91,7 +92,7 @@
  "warn.update_accepted": "Il codice dell'aggiornamento differisce dal dump di riferimento {version} ({modules}); proseguo come richiesto. Il gioco potrebbe non funzionare.",
  "warn.cheats_skipped": "Non è stato possibile creare i cheat della cartella mods che modificano il codice di gioco; il gioco verrà installato senza di essi. Dettagli: {log}",
  "warn.exefs_skipped": "Non è stato possibile creare le patch ExeFS (.ips, .pchtxt) delle mod; il gioco verrà installato senza di esse. Dettagli: {log}",
-  "warn.xbox_prompts_failed": "Non è stato possibile preparare le icone dei pulsanti Xbox (codice di uscita {code}); il gioco manterrà quelle di Switch. Dettagli: {log}",
+  "warn.xbox_prompts_failed": "Non è stato possibile preparare le icone dei pulsanti Xbox e PlayStation (codice di uscita {code}); il gioco manterrà quelle di Switch. Dettagli: {log}",
   "warn.dlc_failed": "Non è stato possibile copiare la cartella DLC: {detail}. Il gioco funziona senza di essa; esegui di nuovo il programma di installazione per aggiungerla.",
   "warn.lang_failed": "Non è stato possibile copiare i file delle lingue: {detail}. Il menu è in inglese; esegui di nuovo il programma di installazione per aggiungerli.",
   "warn.shaders_skipped": "Il driver grafico si è arrestato durante la creazione di alcuni shader, quindi {count} sono stati esclusi dalla preparazione. Il gioco li creerà al primo utilizzo, ma il driver potrebbe arrestarsi di nuovo; un aggiornamento del driver potrebbe risolvere. Dettagli: {log}",

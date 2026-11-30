@@ -140,6 +140,57 @@ def copy_catalogs(ctx):
             replace_file(src, target)
 
 
+PROMPTS_FOLDERS = ('romfs-patches-xbox', 'romfs-patches-playstation')
+
+
+def prompts_key(ctx):
+    """Fingerprint of what the button-prompts overlays are built from: the tool, the mods' sources and the game's
+    RomFS (its expected hash: the install's image is verified against it)."""
+    return fingerprint('prompts-1', ctx.layout.tools / 'make_prompts_folders.py', ctx.layout.root / 'controller-ui',
+                       expected_game(ctx)['romfs']['sha256'])
+
+
+def prompts_current(ctx, key):
+    """Whether both overlays were built from key and their ui.pkz still matches the size and hash of its manifest (the
+    game refuses a damaged one and tells the player to run the setup again, which must then rebuild it)."""
+    if ctx.state.get('prompts') != key:
+        return False
+    for name in PROMPTS_FOLDERS:
+        try:
+            row = (ctx.dest / name / 'manifest.tsv').read_text(encoding='utf-8').split('\n', 1)[0].split('\t')
+            pkz = ctx.dest / name / row[0]
+            if len(row) < 3 or pkz.stat().st_size != int(row[1]) or file_sha256(pkz) != row[2]:
+                return False
+        except (OSError, ValueError, IndexError):
+            return False
+    return True
+
+
+def build_prompts(ctx):
+    """The controller button mods (controller-ui/*.glyphs, tools/make_prompts_folders.py) drawn into the player's own
+    ui.pkz, as repacked overlays next to astralchain.exe, picked up through AC_PROMPTS (auto by default). The release
+    carries only the blocks the mods' authors redrew, no game file. Cleanup runs it on every install and update, and
+    the tool only when its key changed or an overlay is missing or damaged: a release that only changes the tool or
+    the mods (the PlayStation prompts in every language) reaches the players without a compile of its own. About 1.5 s
+    when it runs, the hash check about 0.3 s otherwise. A failure only warns: the game keeps the Switch prompts."""
+    layout, dest = ctx.layout, ctx.dest
+    mods = layout.root / 'controller-ui'
+    if not mods.is_dir():
+        return
+    key = prompts_key(ctx)
+    if prompts_current(ctx, key):
+        return
+    ctx.reporter.progress('cleanup', 'prompts', force=True)
+    ctx.state.pop('prompts', None)
+    code, log = run_tool(ctx, 'cleanup', layout.tools / 'make_prompts_folders.py',
+                         ['--xbox', mods / 'xbox.glyphs', '--playstation', mods / 'playstation.glyphs',
+                          '--romfs', dest / 'romfs', '--out', dest])
+    if code:
+        ctx.reporter.warning('warn.xbox_prompts_failed', code=code, log=str(log))
+    else:
+        ctx.state['prompts'] = key
+
+
 def install_dlcs(src, dst):
     """The release's DLC sources (dlc/, docs/dlc.md) into the install folder's dlc/, where astralchain.exe reads them
     with the setting dlc = 1. Each DLC folder of the release replaces the folder of its name whole, so a file an
@@ -916,16 +967,6 @@ class Compile(Step):
             raise InstallError('compile.exe_in_use', path=str(dest / layout.xlate.name)) from None
         for dll in layout.dlls:
             replace_file(dll, dest / dll.name)
-        # The controller button mods (controller-ui/, tools/make_prompts_folders.py): repacked ui.pkz overlays
-        # next to the installed exe, picked up through AC_PROMPTS (auto by default). A failure only warns: the
-        # game keeps the Switch prompts.
-        prompts = layout.root / 'controller-ui'
-        if prompts.is_dir():
-            code, log = run_tool(ctx, 'compile', layout.tools / 'make_prompts_folders.py',
-                                  ['--xbox-mod', prompts / 'xbox', '--playstation-mod', prompts / 'playstation',
-                                   '--romfs', dest / 'romfs', '--out', dest])
-            if code:
-                rep.warning('warn.xbox_prompts_failed', code=code, log=str(log))
         return {'exe_sha256': file_sha256(dest / exe.name), 'cpu': cpu}
 
 
@@ -1032,6 +1073,7 @@ class Cleanup(Step):
             copy_catalogs(ctx)
         except OSError as e:
             rep.warning('warn.lang_failed', detail=str(e))
+        build_prompts(ctx)
         rep.progress('cleanup', 'temp', force=True)
         for stale in dest.glob('update-merge-*'):
             remove(stale)

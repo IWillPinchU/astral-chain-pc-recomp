@@ -28,6 +28,7 @@
  "phase.prepare.libraries": "Building the shaders for the graphics driver",
  "phase.prepare.pack": "Packing the shader cache into one file",
  "phase.cleanup.ini": "Writing astralchain.ini",
+ "phase.cleanup.prompts": "Preparing the button prompts",
  "phase.cleanup.temp": "Removing temporary files",
 
  "cli.usage": "Invalid command line: {detail}",
@@ -91,7 +92,7 @@
  "warn.update_accepted": "The update code differs from the reference {version} dump ({modules}); carrying on because you asked. The game may not run.",
  "warn.cheats_skipped": "The cheats of the mods folder that change the game's code could not be built; the game installs without them. Details: {log}",
  "warn.exefs_skipped": "The mods' ExeFS patches (.ips, .pchtxt) could not be built; the game installs without them. Details: {log}",
- "warn.xbox_prompts_failed": "The Xbox button prompts could not be prepared (exit code {code}); the game keeps the Switch prompts. Details: {log}",
+ "warn.xbox_prompts_failed": "The Xbox and PlayStation button prompts could not be prepared (exit code {code}); the game keeps the Switch prompts. Details: {log}",
  "warn.dlc_failed": "The DLC folder could not be copied: {detail}. The game runs without it; run the setup again to add it.",
  "warn.lang_failed": "The language files could not be copied: {detail}. The menu shows in English; run the setup again to add them.",
  "warn.shaders_skipped": "The graphics driver crashed while building some shaders, so {count} were left out of the preparation. The game builds them when it first needs them, and the driver may crash there too; a driver update may fix it. Details: {log}",

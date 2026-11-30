@@ -276,7 +276,7 @@ def copy_romfs_patches(version, out):
     """astralchain.exe loads romfs-patches beside romfs-index.bin (runtime/romfs.c overlay_init). tools/make_romfs_patches.py
     writes them into build/<version> only, so a build in another directory ran without the 60 fps overlay (the quick
     menus' captured background turned black). Copies them when their manifest differs; romfs-patches-xbox and
-    romfs-patches-playstation (the button mods, tools/make_prompts_folders.py --prompts) the same way when
+    romfs-patches-playstation (the button mods, tools/make_prompts_folders.py) the same way when
     they were made."""
     for name in ('romfs-patches', 'romfs-patches-xbox', 'romfs-patches-playstation'):
         src = ROOT / 'build' / version / name
