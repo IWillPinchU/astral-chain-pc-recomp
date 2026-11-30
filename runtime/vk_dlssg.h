@@ -67,6 +67,7 @@ void vk_dlssg_release(void);          // vk_dlaa_release, the device idle, befor
 const char *vk_dlssg_running(void);
 int vk_dlssg_choice_state(void);
 int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 4); 0 none
+int vk_dlssg_paces_reflex_input(void);   // the host owns the game limit and input deadline for this FG mode
 uint64_t vk_dlssg_fifo_period_ns(void);   // active FIFO VRR base period in ns (0 when inactive); any thread
 // The methods for the menu: 1 DLSS, 2 FSR 3. Whether one runs here (offered, not failed), and the one in use (0 none).
 int vk_dlssg_method_offered(int m);

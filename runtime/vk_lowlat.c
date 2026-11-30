@@ -144,18 +144,19 @@ static void marker(VkLatencyMarkerNV m, uint64_t id) {
     plat_mutex_unlock_shared(&sc_lock);
 }
 
-// Reflex's sleep mode, set again on every new swapchain (it starts with low latency off) and when the pacer's period
-// changes: the driver's frame limit is the pacer's (AC_FPS, a held cutscene at 30), so its sleep and the pacer agree.
+// Apply the sleep mode when the swapchain, frame period or pacing path changes. During 60 FPS gameplay with FSR 2x in FIFO,
+// the host already limits the game and schedules both flips. Keep Reflex and its markers enabled and
+// leave its optional minimum interval at zero so the driver's FPS limiter cannot drift against those slots.
 static void reflex_mode_apply(void) {
     if (g_backend != LL_REFLEX) return;
     uint64_t period = __atomic_load_n(&g_period, __ATOMIC_RELAXED);
-    uint32_t min_us = period ? (uint32_t)(period / 1000) : 0;
+    uint32_t min_us = period && !vk_dlssg_paces_reflex_input() ? (uint32_t)(period / 1000) : 0;
     plat_mutex_lock_shared(&sc_lock);
     if (g_sc && (g_mode_set != vk_lowlat_mode() || min_us != g_min_us)) {
         VkLatencySleepModeInfoNV mi = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = VK_TRUE,
                                        .lowLatencyBoost = vk_lowlat_mode() == 2, .minimumIntervalUs = min_us};
         VkResult r = p_set_mode(vk_ctx()->device, g_sc, &mi);
-        if (g_mode_set < 0 || r != VK_SUCCESS)
+        if (g_mode_set < 0 || r != VK_SUCCESS || (rt_trace & RT_TRACE_LATENCY))
             rt_log("lowlat: Reflex sleep mode %s, minimum interval %u us: %s", vk_lowlat_mode() == 2 ? "on + boost" : "on",
                    min_us, r == VK_SUCCESS ? "set" : "refused");
         g_mode_set = vk_lowlat_mode();
@@ -265,7 +266,7 @@ static void gpu_done(void *arg) {
     r->gpu_done = now;
     int missed = r->slot && now > r->slot + 500000;
     if (missed) __atomic_add_fetch(&g_missed, 1, __ATOMIC_RELAXED);
-    if (g_backend != LL_BUILTIN) return;
+    if (g_backend != LL_BUILTIN && !(g_backend == LL_REFLEX && vk_dlssg_paces_reflex_input())) return;
     uint64_t period = __atomic_load_n(&g_period, __ATOMIC_RELAXED);
     plat_mutex_lock(&est_lock);
     est_w[est_head] = now - r->start;
@@ -372,7 +373,12 @@ void lowlat_acquire(int image) {
     if (!g_on) return;
     uint64_t slept = 0, t0 = perf_begin(), id = __atomic_load_n(&g_next, __ATOMIC_RELAXED) + PID_STRIDE;
     switch (g_backend) {
-    case LL_REFLEX: reflex_sleep(); break;
+    case LL_REFLEX:
+        reflex_sleep();
+        // The driver handles queued GPU work. With the FG pacer owning the frame limit,
+        // use any remaining slack before input against the same slot that will drive the flips.
+        if (vk_dlssg_paces_reflex_input()) builtin_sleep(id);
+        break;
     case LL_ANTILAG: antilag_update(); break;
     case LL_BUILTIN: builtin_sleep(id); break;
     }

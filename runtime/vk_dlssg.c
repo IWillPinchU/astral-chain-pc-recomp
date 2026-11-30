@@ -121,6 +121,7 @@ static struct {
     volatile int32_t failed[3];   // per method: off for the run (image creation, the method failing again and again)
     volatile int32_t shown;   // the multiplier last shown, 0 none
     uint64_t shown_ns;        // when (plat_now_ns)
+    volatile int32_t pace_reflex_input;  // the host paces input during 60 FPS gameplay with 2x FSR in FIFO
     volatile int32_t fifo_want_m;   // requested FG multiplier (2..max) while active, 0 when off/paused
     uint64_t fifo_period_ns;        // active FIFO VRR base period in ns (0 when inactive)
     int fifo_cap_logged_m;          // game thread: last VRR cap logged
@@ -756,6 +757,7 @@ int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, ui
     int max = s ? max_of(G.meth) : 0, hdr = vk_hdr_active();
     if (!s || !max || !format_ok(fmt, hdr)) {
         G.prev_shown = 0, G.auto_m = 0, G.fit_m = 0, G.capped = 0;
+        plat_xchg32(&G.pace_reflex_input, 0);
         plat_xchg32(&G.fifo_want_m, 0);
         vk_present_pre_record(NULL);
         log_state(!f->on ? f->why : !s ? FG_WHY_OFF : !max ? FG_WHY_NO_METHOD : FG_WHY_FORMAT, 0, 0, "");
@@ -777,6 +779,7 @@ int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, ui
     if (m > max) m = max;
     if (m < 2) {
         G.prev_shown = 0, G.fit_m = 0, G.capped = 0;
+        plat_xchg32(&G.pace_reflex_input, 0);
         plat_xchg32(&G.fifo_want_m, 0);
         vk_present_pre_record(NULL);
         char d[96];
@@ -805,6 +808,8 @@ int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, ui
         G.capped = 0;
         G.fit_m = m;
     }
+    int pace_input = G.meth == M_FSR && m == 2 && fifo && limit_hz == 60.0 && !frame_step_in_cutscene();
+    plat_xchg32(&G.pace_reflex_input, pace_input);
     log_state(FG_WHY_RUNS, m - 1, G.meth, hdr ? ", HDR10" : "");
     G.period_ns = period_ns;
     G.fr = *f, G.win = win, G.wfmt = fmt, G.hdr = hdr, G.fmt = hdr ? HDR_FMT : fmt, G.n = m - 1, G.pw = w, G.ph = h;
@@ -870,7 +875,12 @@ uint64_t vk_dlssg_fifo_period_ns(void) {
     return __atomic_load_n(&G.fifo_period_ns, __ATOMIC_RELAXED);
 }
 
+int vk_dlssg_paces_reflex_input(void) {
+    return plat_cas32(&G.pace_reflex_input, 0, 0);
+}
+
 void vk_dlssg_release(void) {
+    plat_xchg32(&G.pace_reflex_input, 0);
     plat_xchg32(&G.fifo_want_m, 0);
     __atomic_store_n(&G.fifo_period_ns, 0, __ATOMIC_RELAXED);
     free_all(0);
