@@ -7,6 +7,10 @@
 int wsys_open(void);                       // makes the window (and its thread); 0 on failure. Once.
 VkSurfaceKHR wsys_surface(VkInstance inst);   // a new Vulkan surface of the window; VK_NULL_HANDLE on failure
 void wsys_client_size(int *w, int *h);     // the drawable area in pixels
+#ifdef _WIN32
+int wsys_foreground(void);                 // the game window owns the physical foreground
+void *wsys_exclusive_monitor(void);        // HMONITOR covered by the foreground native exclusive window, or NULL
+#endif
 int wsys_minimized(void);                  // nothing to present into
 void wsys_resize(int w, int h);            // gfx_window_resize: the drawable area becomes w x h
 // --probe-window (gfx_window_probe.c): synthetic window events, handled on the window thread before these return.

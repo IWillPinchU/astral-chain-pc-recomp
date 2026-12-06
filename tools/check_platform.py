@@ -22,6 +22,8 @@ ALLOWED = {
     # Device-lost exit: TerminateProcess in an _WIN32 branch (ExitProcess would hang on a lost device), _Exit
     # elsewhere.
     "vk_device.c": "device-lost TerminateProcess in an _WIN32 branch, _Exit elsewhere",
+    # Exclusive fullscreen: Win32 HMONITOR / VK_EXT_full_screen_exclusive structs in _WIN32 branches.
+    "gfx_present.c": "Win32 VK_EXT_full_screen_exclusive surface structs/queries in _WIN32 branches",
 }
 
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"](windows|winsock2|ws2tcpip|synchapi|memoryapi|processthreadsapi|'

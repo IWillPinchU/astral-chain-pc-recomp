@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <vulkan/vulkan_win32.h>
 #endif
 
 #include "cfg.h"
@@ -77,6 +78,10 @@ static void mesa_cache_beside_exe(void) {
     plat_setenv("MESA_SHADER_CACHE_DIR", dir);
 }
 
+#ifdef _WIN32
+static int g_surface_caps2;
+#endif
+
 static int create_instance(void) {
     mesa_cache_beside_exe();
     const char *ext[24];
@@ -95,6 +100,10 @@ static int create_instance(void) {
     if (validate) plat_exit_skip_unload();
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+#ifdef _WIN32
+    g_surface_caps2 = instance_ext_present(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    if (g_surface_caps2) ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+#endif
     vk_xess_instance_exts(ext, &n_ext, 24);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Astral Chain Recomp",
                              .pEngineName = "Astral Chain Recomp", .apiVersion = VK_API_VERSION_1_3};
@@ -295,6 +304,12 @@ static int create_device(void) {
         CHAIN(fbl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT);
         CHAIN(lr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR);
     }
+#ifdef _WIN32
+    if (g_surface_caps2 && has_ext(ep, ne, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+        g_vk.has_full_screen_exclusive = 1;
+    }
+#endif
     vk_dlaa_device_exts(ep, ne, ext, &n_ext, 56);   // NGX's; the slots after them stay for XeSS's and the ones below
     // XeSS's, when its whole list and every feature it asks for are there; its one non-core feature structure is chained
     if (vk_xess_device_exts(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, 72))

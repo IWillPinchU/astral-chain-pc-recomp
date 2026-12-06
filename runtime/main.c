@@ -473,7 +473,11 @@ static int selftest(void) {
 static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-mods | --probe-dlc | --probe-kernel | --probe-ipc | --probe-services | --probe-libc | --probe-fs | --probe-gfx-abi | "
-                    "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
+                    "--probe-nvn | --probe-nvn-tex | --probe-window | "
+#ifdef _WIN32
+                    "--probe-window-modes | "
+#endif
+                    "--probe-shader | --probe-vkmem | "
                     "--probe-vkexec | --probe-astc | --probe-latency | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
@@ -602,6 +606,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-nvn")) return probe_nvn();
     if (!strcmp(mode, "--probe-nvn-tex")) return probe_nvn_tex();
     if (!strcmp(mode, "--probe-window")) return probe_window();
+#ifdef _WIN32
+    if (!strcmp(mode, "--probe-window-modes")) return probe_window_modes();
+#endif
     if (!strcmp(mode, "--probe-shader")) return probe_shader();
     if (!strcmp(mode, "--probe-vkmem")) return probe_vkmem();
     if (!strcmp(mode, "--probe-vkexec")) return probe_vkexec();

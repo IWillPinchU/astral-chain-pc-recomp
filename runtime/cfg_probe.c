@@ -137,6 +137,22 @@ int probe_cfg(void) {
     CHECK(m && EQ(m->def, "60") && m->live, "meta: fps defaults to 60 and is live");
     m = cfg_meta("ASYNC_PREEMPT");
     CHECK(m && EQ(m->values, "0|1|2") && !m->live, "meta: async_preempt takes 0|1|2 and needs a restart");
+    // Existing fullscreen values and environment overrides must select the same mode in the menu and the renderer.
+    plat_setenv("AC_FULLSCREEN", NULL);
+    cfg_set("AC_FULLSCREEN", "0");
+    CHECK(!cfg_bool("AC_FULLSCREEN") && cfg_int("AC_FULLSCREEN") == 0, "fullscreen: legacy windowed setting");
+    cfg_set("AC_FULLSCREEN", "1");
+    CHECK(cfg_bool("AC_FULLSCREEN") && cfg_int("AC_FULLSCREEN") == 1, "fullscreen: legacy borderless setting");
+    plat_setenv("AC_FULLSCREEN", "false");
+    CHECK(!cfg_bool("AC_FULLSCREEN") && EQ(cfg_value("AC_FULLSCREEN"), "0"), "fullscreen: boolean environment override");
+    plat_setenv("AC_FULLSCREEN", "2");
+#ifdef _WIN32
+    CHECK(cfg_bool("AC_FULLSCREEN") && cfg_int("AC_FULLSCREEN") == 2, "fullscreen: exclusive requested from environment");
+#else
+    CHECK(cfg_int("AC_FULLSCREEN") == 1, "fullscreen: portable fallback to desktop fullscreen on SDL");
+#endif
+    plat_setenv("AC_FULLSCREEN", NULL);
+    CHECK(cfg_int("AC_FULLSCREEN") == 1, "fullscreen: persisted mode returns after removing the override");
     m = cfg_meta("ac_vk_present");
     CHECK(m && EQ(m->key, "VK_PRESENT") && EQ(m->values, "mailbox|fifo|immediate") && m->live,
           "meta: prefix and case are accepted");

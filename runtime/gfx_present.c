@@ -28,6 +28,10 @@
 #include "vk.h"
 #include "vk_dlssg.h"
 #include "vk_streamline.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#endif
 
 // Blits in flight, each with its command buffer, fence and acquire semaphore: 2, or 8 while frame generation
 // (vk_dlssg.c) is set, since it presents up to four pictures per game frame: with 2, every other blit waited for the
@@ -50,11 +54,11 @@ static VkSurfaceKHR g_surface;
 static volatile int32_t g_dirty;               // the window was resized; swapchain stale
 static volatile int32_t g_restart;             // gfx_window_request_restart: closing the window starts the game again
 static volatile int32_t g_focused = 1;
-static volatile int32_t g_focus_msgs;
+static volatile int32_t g_focus_msgs, g_surface_check;
 static PlatRMutex g_start_lock;       // gfx_window_start / vsync start
 static int g_started;
 
-void gfx_window_mark_dirty(void) { plat_xchg32(&g_dirty, 1); }
+void gfx_window_mark_dirty(void) { plat_xchg32(&g_surface_check, 1); }
 
 // The window gained or lost the focus: the game gets nn::oe's notification message and pause.c reads the state. The
 // line carries the local wall time, the only one in the log: when a GPU hang takes the whole system down, the log ends
@@ -64,6 +68,7 @@ void gfx_window_focus_changed(int in) {
     plat_xchg32(&g_focused, in);
     oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
     plat_inc32(&g_focus_msgs);
+    gfx_window_mark_dirty();   // a focus transition may relinquish or reacquire a display
     struct tm t;
     plat_local_time(&t);
     rt_log("gfx: window %s the focus at %04d-%02d-%02d %02d:%02d:%02d local time", in ? "gained" : "lost",
@@ -133,7 +138,12 @@ double gfx_window_refresh_hz(void) { return plat_cas32(&g_rate_mhz, 0, 0) / 1000
 // ---- swapchain and present state (g_pl)
 static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
+static void *g_sc_target;                   // monitor the swapchain was created for, even while access is released
+static void *g_sc_monitor;                  // non-NULL only while the driver grants exclusive access (g_pl)
 static VkFormat g_sc_fmt;
+static VkColorSpaceKHR g_sc_colorspace;
+static VkPresentModeKHR g_sc_mode;
+static VkSurfaceTransformFlagBitsKHR g_sc_transform;
 static int g_sc_hdr;                        // HDR10 (AC_HDR, vk_hdr.c): PQ code values in Rec. 2020
 static VkExtent2D g_sc_ext;
 static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR,
@@ -276,17 +286,143 @@ static void window_settings_live(void) {
 // ---- swapchain
 static const char *g_present_got = "";   // the AC_VK_PRESENT value of the mode the swapchain got; "" before one
 
-static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
+#ifdef _WIN32
+static struct {
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR capabilities;
+    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR formats;
+    PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT modes;
+    PFN_vkAcquireFullScreenExclusiveModeEXT acquire;
+    PFN_vkReleaseFullScreenExclusiveModeEXT release;
+    void *denied_monitor;
+    unsigned denied_focus, acquired_focus;
+} fse;
+
+static void init_exclusive(VkCtx *c) {
+    memset(&fse, 0, sizeof fse);
+    if (!c->has_full_screen_exclusive || vk_sl_active()) return;
+    fse.capabilities = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+    fse.formats = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceSurfaceFormats2KHR");
+    fse.modes = (PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT)vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceSurfacePresentModes2EXT");
+    fse.acquire = (PFN_vkAcquireFullScreenExclusiveModeEXT)vkGetDeviceProcAddr(c->device, "vkAcquireFullScreenExclusiveModeEXT");
+    fse.release = (PFN_vkReleaseFullScreenExclusiveModeEXT)vkGetDeviceProcAddr(c->device, "vkReleaseFullScreenExclusiveModeEXT");
+}
+
+static void exclusive_fallback(void *monitor, const char *why, VkResult result) {
+    fse.denied_monitor = monitor;
+    fse.denied_focus = gfx_window_focus_messages();
+    rt_log("gfx: using windowed fullscreen: %s (%d)", why, (int)result);
+}
+
+static void *exclusive_monitor(void) {
+    void *monitor = wsys_exclusive_monitor();
+    if (!monitor) fse.denied_monitor = NULL;
+    if (!monitor || !gfx_window_focused() || wsys_minimized()) return NULL;
+    if (fse.denied_monitor == monitor && fse.denied_focus == gfx_window_focus_messages()) return NULL;
+    if (!fse.capabilities || !fse.formats || !fse.modes || !fse.acquire || !fse.release) {
+        exclusive_fallback(monitor, vk_sl_active() ? "Vulkan exclusive fullscreen unavailable under Streamline" : "Vulkan exclusive fullscreen unavailable",
+                           VK_ERROR_EXTENSION_NOT_PRESENT);
+        return NULL;
+    }
+    return monitor;
+}
+#endif
+
+int gfx_window_exclusive_active(void) {
+    plat_rmutex_lock(&g_pl);
+    int active = g_sc_monitor != NULL;
+    plat_rmutex_unlock(&g_pl);
+    return active;
+}
+
+static VkResult surface_result(VkResult r, const char *operation) {
+#ifdef _WIN32
+    if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
+        // If focus already returned before this present, try the newly active window.
+        if (g_sc_monitor && fse.acquired_focus == gfx_window_focus_messages() &&
+            gfx_window_focused() && wsys_exclusive_monitor() == g_sc_monitor)
+            exclusive_fallback(g_sc_monitor, operation, r);
+        g_sc_monitor = NULL;
+        gfx_window_mark_dirty();   // losing ownership alone does not retire the swapchain
+    }
+#else
+    (void)operation;
+#endif
+    return r;
+}
+
+#ifdef _WIN32
+static VkResult acquire_exclusive(VkCtx *c, VkSwapchainKHR chain, void *monitor) {
+    VkResult r = fse.acquire(c->device, chain);
+    if (r == VK_SUCCESS) {
+        g_sc_monitor = monitor;
+        fse.acquired_focus = gfx_window_focus_messages();
+        rt_log("gfx: acquired Vulkan exclusive fullscreen");
+    }
+    return surface_result(r, "exclusive fullscreen acquisition");
+}
+#endif
+
+static void release_exclusive(VkCtx *c) {
+#ifdef _WIN32
+    if (g_sc_monitor) {
+        VkResult r = fse.release(c->device, g_sc);
+        surface_result(r, "exclusive fullscreen release");
+        if (r != VK_SUCCESS) rt_log("gfx: releasing exclusive fullscreen returned %d", (int)r);
+        g_sc_monitor = NULL;
+    }
+#else
+    (void)c;
+#endif
+}
+
+typedef struct {
+    VkSurfaceCapabilitiesKHR caps;
+    VkSurfaceFormatKHR formats[64];
+    VkPresentModeKHR modes[16];
+    uint32_t nformats, nmodes;
+} SurfaceSupport;
+
+static int has_results(VkResult r, uint32_t n) {
+    return (r == VK_SUCCESS || r == VK_INCOMPLETE) && n;
+}
+
+static int query_surface(VkPhysicalDevice pd, SurfaceSupport *s) {
+    if (surface_result(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, g_surface, &s->caps), "capability query") != VK_SUCCESS) return 0;
+    s->nformats = sizeof s->formats / sizeof s->formats[0];
+    VkResult r = surface_result(vkGetPhysicalDeviceSurfaceFormatsKHR(pd, g_surface, &s->nformats, s->formats), "format query");
+    if (!has_results(r, s->nformats)) return 0;
+    s->nmodes = sizeof s->modes / sizeof s->modes[0];
+    r = surface_result(vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &s->nmodes, s->modes), "present mode query");
+    return has_results(r, s->nmodes);
+}
+
+#ifdef _WIN32
+static int query_exclusive(VkPhysicalDevice pd, VkSurfaceFullScreenExclusiveInfoEXT *policy, SurfaceSupport *s) {
+    VkPhysicalDeviceSurfaceInfo2KHR info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+                                            .pNext = policy, .surface = g_surface};
+    VkSurfaceCapabilitiesFullScreenExclusiveEXT supported = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_FULL_SCREEN_EXCLUSIVE_EXT};
+    VkSurfaceCapabilities2KHR caps = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &supported};
+    VkResult r = surface_result(fse.capabilities(pd, &info, &caps), "exclusive capability query");
+    if (r != VK_SUCCESS || !supported.fullScreenExclusiveSupported) return 0;
+    s->caps = caps.surfaceCapabilities;
+    VkSurfaceFormat2KHR formats[sizeof s->formats / sizeof s->formats[0]] = {0};
+    s->nformats = sizeof formats / sizeof formats[0];
+    for (uint32_t i = 0; i < s->nformats; ++i) formats[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+    r = surface_result(fse.formats(pd, &info, &s->nformats, formats), "exclusive format query");
+    if (!has_results(r, s->nformats)) return 0;
+    for (uint32_t i = 0; i < s->nformats; ++i) s->formats[i] = formats[i].surfaceFormat;
+    s->nmodes = sizeof s->modes / sizeof s->modes[0];
+    r = surface_result(fse.modes(pd, &info, &s->nmodes, s->modes), "exclusive present mode query");
+    return has_results(r, s->nmodes);
+}
+#endif
+
+static VkPresentModeKHR pick_present_mode(const SurfaceSupport *s) {
     const char *e = cfg_value("AC_VK_PRESENT");
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
-    uint32_t n = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, NULL);
-    VkPresentModeKHR m[16];
-    if (n > 16) n = 16;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, m);
     VkPresentModeKHR got = VK_PRESENT_MODE_FIFO_KHR;
-    for (uint32_t i = 0; i < n; i++) if (m[i] == want) got = want;
+    for (uint32_t i = 0; i < s->nmodes; i++) if (s->modes[i] == want) got = want;
     const char *name = got == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : got == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo";
     __atomic_store_n(&g_present_got, name, __ATOMIC_RELEASE);
     static int logged = -1;   // the mode last logged: a change from the menu shows in the log
@@ -307,7 +443,19 @@ static void flip_locked(void) {
     if (!g_sc) return;
     int sl_fg = vk_dlssg_using_streamline();
     if (vk_sl_max()) {
-        if (g_flip_game) vk_dlssg_streamline(g_flip_lid);
+        int generate = g_flip_game;
+#ifdef _WIN32
+        // Alt-Tab can land between the blit and this flip. Present the acquired image once
+        // with interpolation off before releasing exclusive ownership.
+        if (g_sc_target && (!g_sc_monitor || !gfx_window_focused() ||
+            fse.acquired_focus != gfx_window_focus_messages() || wsys_exclusive_monitor() != g_sc_monitor)) {
+            generate = 0;
+            gfx_window_mark_dirty();
+        } else if (!gfx_window_focused() && cfg_int("AC_FULLSCREEN") == 2) {
+            generate = 0;   // the temporary windowed swapchain while the player is away
+        }
+#endif
+        if (generate) vk_dlssg_streamline(g_flip_lid);
         else vk_sl_options(NULL, VK_NULL_HANDLE, 0, 0, 1);
     }
     g_flip_game = 0;
@@ -330,6 +478,7 @@ static void flip_locked(void) {
     vk_lowlat_flip_end(g_flip_lid, pid);
     g_flip_lid = 0;
     vk_device_fault_report(r);
+    surface_result(r, "present");
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
 
@@ -354,23 +503,46 @@ static int prepare_swapchain_release(VkCtx *c) {
     return !g_sc || vk_sl_release_swapchain();
 }
 
+static void release_swapchain_images(VkCtx *c) {
+    for (uint32_t i = 0; i < g_sc_n; i++) {
+        vkDestroySemaphore(c->device, g_render_done[i], NULL);
+        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
+        g_sc_view[i] = VK_NULL_HANDLE;
+    }
+    g_sc_n = 0;
+}
+
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
-static int create_swapchain(void) {
+static int create_swapchain(int check_only) {
     flip_locked();   // the acquired image goes out before its swapchain is replaced
     VkCtx *c = vk_ctx();
-    VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, g_surface, &caps) != VK_SUCCESS) return 0;
+    if (!g_surface) return 0;
+    SurfaceSupport support;
+    void *monitor = NULL;
+    const void *policy_info = NULL;
+#ifdef _WIN32
+    monitor = exclusive_monitor();
+    VkSurfaceFullScreenExclusiveWin32InfoEXT win = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT,
+                                                    .hmonitor = monitor};
+    VkSurfaceFullScreenExclusiveInfoEXT policy = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT,
+                                                  .pNext = &win, .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT};
+    if (monitor) {
+        if (query_exclusive(c->phys, &policy, &support)) policy_info = &policy;
+        else {
+            exclusive_fallback(monitor, "display does not offer exclusive presentation", VK_ERROR_FEATURE_NOT_PRESENT);
+            monitor = NULL;
+        }
+    }
+#endif
+    if (!monitor && !query_surface(c->phys, &support)) return 0;
+    VkSurfaceCapabilitiesKHR caps = support.caps;
     int cw = 0, ch = 0;
     wsys_client_size(&cw, &ch);
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
-    uint32_t nf = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
-    if (!nf) return 0;
+    uint32_t nf = support.nformats;
+    const VkSurfaceFormatKHR *fmts = support.formats;
     // UNORM: the blit writes the bytes the game wrote (no sRGB encode). AC_HDR: HDR10 when the surface offers it.
     VkSurfaceFormatKHR sf = fmts[0];
     int hdr = vk_hdr_surface_format(fmts, nf, &sf), found = hdr;
@@ -378,6 +550,26 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
+    VkPresentModeKHR mode = pick_present_mode(&support);
+    if (check_only && g_sc && monitor == g_sc_target && ext.width == g_sc_ext.width && ext.height == g_sc_ext.height &&
+        sf.format == g_sc_fmt && sf.colorSpace == g_sc_colorspace && hdr == g_sc_hdr &&
+        mode == g_sc_mode && caps.currentTransform == g_sc_transform && g_sc_n >= caps.minImageCount &&
+        (!caps.maxImageCount || g_sc_n <= caps.maxImageCount)) {
+#ifdef _WIN32
+        if (monitor && !g_sc_monitor) {
+            VkResult r = acquire_exclusive(c, g_sc, monitor);
+            if (r != VK_SUCCESS) {
+                if (r != VK_ERROR_SURFACE_LOST_KHR && r != VK_ERROR_DEVICE_LOST)
+                    exclusive_fallback(monitor, "exclusive fullscreen reacquisition failed", r);
+                vk_device_fault_report(r);
+                return 0;
+            }
+        }
+        if (g_sc_monitor) fse.acquired_focus = gfx_window_focus_messages();
+#endif
+        vk_sl_refresh_options();
+        return 1;
+    }
     uint32_t count = caps.minImageCount + 1;
     // frame generation (vk_dlssg.c): its pictures go out a few milliseconds apart, and in FIFO each one waits for a
     // display refresh, so the acquire of the next would wait for one too
@@ -390,44 +582,73 @@ static int create_swapchain(void) {
         vk_queue_unlock();
         return 0;
     }
-    VkSwapchainKHR old = g_sc;
+    VkSwapchainKHR old = g_sc, next = VK_NULL_HANDLE;
+    // oldSwapchain can implicitly transfer fullscreen ownership, even from a driver-managed chain.
+    // Start with an unowned display before acquiring explicitly or going back to windowed presentation.
+    if (old && (monitor || g_sc_target)) {
+        release_exclusive(c);
+        release_swapchain_images(c);
+        vk_lowlat_swapchain(VK_NULL_HANDLE);
+        vk_wsi.DestroySwapchainKHR(c->device, old, NULL);
+        old = g_sc = VK_NULL_HANDLE;
+        g_sc_target = NULL;
+    }
     VkSwapchainCreateInfoKHR ci = {
-        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = policy_info, .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainLatencyCreateInfoNV lat;
     vk_lowlat_swapchain_info(&lat, &ci);   // Reflex: the swapchain takes part in the driver's latency sleep
-    VkResult r = vk_wsi.CreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    VkResult r = surface_result(vk_wsi.CreateSwapchainKHR(c->device, &ci, NULL, &next), "swapchain creation");
+#ifdef _WIN32
+    if (monitor) {
+        if (r == VK_SUCCESS) {
+            r = acquire_exclusive(c, next, monitor);
+            if (r != VK_SUCCESS) {
+                vk_wsi.DestroySwapchainKHR(c->device, next, NULL);
+                next = VK_NULL_HANDLE;
+            }
+        }
+        if (r != VK_SUCCESS && r != VK_ERROR_SURFACE_LOST_KHR && r != VK_ERROR_DEVICE_LOST)
+            exclusive_fallback(monitor, "exclusive swapchain creation or acquisition failed", r);
+    }
+#endif
+    // Supplying oldSwapchain retires it even when creation fails. Never acquire more of its images.
+    g_sc = r == VK_SUCCESS ? next : VK_NULL_HANDLE;
+    uint32_t image_count = 0;
+    VkImage images[MAX_IMAGES];
+    if (g_sc) {
+        VkResult images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, NULL);
+        if (images_result == VK_SUCCESS && image_count && image_count <= MAX_IMAGES)
+            images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, images);
+        if (images_result != VK_SUCCESS || !image_count || image_count > MAX_IMAGES)
+            rt_fatal("gfx: swapchain image enumeration failed (%d, count %u)", (int)images_result, image_count);
+    }
+    release_swapchain_images(c);
+    vk_lowlat_swapchain(g_sc);   // before the old one goes: the markers name the new one from here on
+    if (old) vk_wsi.DestroySwapchainKHR(c->device, old, NULL);
     if (r != VK_SUCCESS) {
-        rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
-        g_sc = old;
+        rt_log("gfx: swapchain setup failed (%d)", (int)r);
+        vk_device_fault_report(r);
         vk_queue_unlock();
         return 0;
     }
-    for (uint32_t i = 0; i < g_sc_n; i++) {
-        vkDestroySemaphore(c->device, g_render_done[i], NULL);
-        if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
-        g_sc_view[i] = VK_NULL_HANDLE;
-    }
-    vk_lowlat_swapchain(g_sc);   // before the old one goes: the markers name the new one from here on
-    if (old) vk_wsi.DestroySwapchainKHR(c->device, old, NULL);
+    g_sc_target = monitor;
     g_sc_fmt = sf.format;
+    g_sc_colorspace = sf.colorSpace;
+    g_sc_mode = mode;
+    g_sc_transform = caps.currentTransform;
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
     res_wide_window(ext.width, ext.height);
-    uint32_t image_count = 0;
-    VkResult images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, NULL);
-    if (images_result == VK_SUCCESS && image_count && image_count <= MAX_IMAGES)
-        images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, g_sc_img);
-    if (images_result != VK_SUCCESS || !image_count || image_count > MAX_IMAGES)
-        rt_fatal("gfx: swapchain image enumeration failed (%d, count %u)", (int)images_result, image_count);
     g_sc_n = image_count;
+    memcpy(g_sc_img, images, image_count * sizeof images[0]);
     static VkExtent2D logged_ext;
     if (logged_ext.width != ext.width || logged_ext.height != ext.height) {
         logged_ext = ext;
@@ -445,6 +666,7 @@ static int create_swapchain(void) {
     free_capture();
     vk_queue_unlock();
     plat_xchg32(&g_dirty, 0);
+    plat_xchg32(&g_surface_check, 0);
     return 1;
 }
 
@@ -731,16 +953,39 @@ static int record_window_picture(VkCommandBuffer cb, unsigned slot, VkImage dst,
 }
 
 // src VK_NULL_HANDLE (gfx_boot_screen): no game picture, the window is cleared to black under the overlay.
+static VkResult acquire_image(VkCtx *c, unsigned slot, uint32_t *index) {
+    VkResult r = vk_wsi.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, index);
+    return surface_result(r, "image acquisition");
+}
+
+// src VK_NULL_HANDLE (gfx_boot_screen): no game picture, the window is cleared to black under the overlay.
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL, none = src == VK_NULL_HANDLE;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     flip_locked();
-    if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
-        if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
+#ifdef _WIN32
+    // Keep the controlled swapchain and all its resources across Alt-Tab. A device-wide idle
+    // here can hold the provider's dispatch lock while its frame-pacing workers need that lock.
+    if (g_sc_target && (!gfx_window_focused() || !wsys_foreground() || wsys_minimized())) {
+        if (vk_sl_max()) vk_sl_options(NULL, VK_NULL_HANDLE, 0, 0, 1);
+        release_exclusive(c);
+        gfx_window_mark_dirty();   // check surface compatibility and reacquire on return
+        goto out;
     }
-    if (wsys_minimized() || !g_sc) goto out;
+#endif
+    if (wsys_minimized()) goto out;
+    int dirty = plat_xchg32(&g_dirty, 0), check = plat_xchg32(&g_surface_check, 0);
+#ifdef _WIN32
+    // Foreground ownership can settle after WM_ACTIVATEAPP. Reconcile the effective monitor even
+    // after the last queued surface check. Ordinary windows only read the backend's cached NULL.
+    if (g_sc && !dirty && !check) check = exclusive_monitor() != g_sc_monitor;
+#endif
+    if ((!g_sc || dirty || check) && !create_swapchain(check && !dirty)) {
+        plat_xchg32(dirty ? &g_dirty : &g_surface_check, 1);
+        goto out;
+    }
 
     unsigned slot = g_frame % (vk_dlssg_scene_wanted() ? FRAMES : FRAMES_PLAIN);
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
@@ -748,11 +993,13 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         goto out;
     }
     uint32_t idx = 0;
-    VkResult r = vk_wsi.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = acquire_image(c, slot, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        plat_xchg32(&g_dirty, 1);
-        if (!create_swapchain()) goto out;
-        r = vk_wsi.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        if (!create_swapchain(0)) {
+            plat_xchg32(&g_dirty, 1);
+            goto out;
+        }
+        r = acquire_image(c, slot, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
@@ -943,7 +1190,7 @@ void gfx_window_resize(int cw, int chh) {
     gfx_window_start();
     wsys_resize(cw, chh);
     plat_rmutex_lock(&g_pl);
-    create_swapchain();
+    create_swapchain(0);
     plat_rmutex_unlock(&g_pl);
 }
 
@@ -975,13 +1222,14 @@ void gfx_window_release_vk(void) {
             g_sc_view[i] = VK_NULL_HANDLE;
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
+        release_exclusive(c);
         vk_lowlat_swapchain(VK_NULL_HANDLE);
         if (g_sc) vk_wsi.DestroySwapchainKHR(c->device, g_sc, NULL);
         if (g_surface) {
             PFN_vkDestroySurfaceKHR destroy = (PFN_vkDestroySurfaceKHR)vk_wsi.GetInstanceProcAddr(c->instance, "vkDestroySurfaceKHR");
             (destroy ? destroy : vkDestroySurfaceKHR)(c->instance, g_surface, NULL);
         }
-        g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
+        g_sc = VK_NULL_HANDLE; g_sc_target = NULL; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);
@@ -994,6 +1242,9 @@ void gfx_window_start(void) {
         VkCtx *c = vk_ctx();
         static int opened;
         if (!opened && !(opened = wsys_open())) rt_fatal("gfx: window creation failed");
+#ifdef _WIN32
+        init_exclusive(c);
+#endif
         g_surface = wsys_surface(c->instance);
         if (!g_surface) rt_fatal("gfx: no Vulkan surface for the window");
 
@@ -1012,7 +1263,7 @@ void gfx_window_start(void) {
         g_frame = 0;
         g_started = 1;
         plat_rmutex_lock(&g_pl);
-        create_swapchain();
+        create_swapchain(0);
         plat_rmutex_unlock(&g_pl);
         int cw = 0, ch = 0;
         wsys_client_size(&cw, &ch);

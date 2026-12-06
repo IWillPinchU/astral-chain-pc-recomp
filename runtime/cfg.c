@@ -121,7 +121,12 @@ static const struct { const char *key, *section; } sections[] = {
 #define RESTART 0
 static const CfgMeta metas[] = {
     // Screen
-    {"FULLSCREEN", "1", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
+#ifdef _WIN32
+    {"FULLSCREEN", "1", "0|1|2", LIVE},
+#else
+    {"FULLSCREEN", "1", "0|1", LIVE},
+#endif
+    {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
     {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
     {"LOW_LATENCY", "off", "off|on|boost", RESTART},   // vk_lowlat.c: the extensions are chosen when the device is made
     {"PERF_OVERLAY", "off", "off|fps|full", LIVE},
@@ -612,7 +617,18 @@ const CfgMeta *cfg_meta_at(int i) { return i >= 0 && (size_t)i < sizeof metas / 
 
 const char *cfg_value(const char *name) {
     const char *e = cfg_get(name);
-    if (e && *e) return e;
+    if (e && *e) {
+        // Both the menu and the window read these values. Preserve older boolean settings from the file or environment.
+        if (!strcasecmp(name, "AC_FULLSCREEN")) {
+            if (!strcmp(e, "0") || !strcasecmp(e, "false") || !strcasecmp(e, "off") ||
+                !strcasecmp(e, "no") || !strcasecmp(e, "windowed")) return "0";
+#ifdef _WIN32
+            if (!strcmp(e, "2") || !strcasecmp(e, "exclusive") || !strcasecmp(e, "exclusive fullscreen")) return "2";
+#endif
+            return "1";   // true, borderless, and the legacy default for any other nonzero value
+        }
+        return e;
+    }
     const CfgMeta *m = cfg_meta(name);
     if (!m) rt_fatal("cfg: %s has no row in the settings table", name);
     return m->def;

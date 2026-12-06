@@ -78,6 +78,10 @@ unsigned gfx_window_dpi(void);                 // the window's DPI (96 at 100% d
 // The present mode the swapchain got, as a AC_VK_PRESENT value ("fifo" when mailbox is missing); "" before the first
 // swapchain. Any thread.
 const char *gfx_window_present_mode(void);
+#ifdef _WIN32
+int gfx_window_is_fullscreen(void);        // the native window currently covers its monitor
+int gfx_window_exclusive_active(void);     // the driver granted the swapchain exclusive access
+#endif
 
 #ifdef __cplusplus
 }

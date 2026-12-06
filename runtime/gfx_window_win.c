@@ -31,7 +31,6 @@ static HWND g_hwnd;
 static PlatEvent g_wnd_ready;   // manual-reset: the window thread made the window or gave up
 static int g_wnd_failed;
 static int g_background;                   // AC_BACKGROUND_WINDOW: the window stays behind the user's windows
-static int g_fs_pending;                   // window thread: AC_FULLSCREEN waits for the first activation
 static volatile int32_t g_dpi = USER_DEFAULT_SCREEN_DPI;   // the window's DPI, set by the window thread
 
 HWND gfx_window_handle(void) { return g_hwnd; }
@@ -51,13 +50,48 @@ int gfx_window_vk_presentable(VkInstance inst, VkPhysicalDevice pd, uint32_t fam
 // ---- window thread
 #define WND_STYLE WS_OVERLAPPEDWINDOW
 #define WM_APP_SETTINGS (WM_APP + 1)
-#define WM_APP_FULLSCREEN (WM_APP + 2)   // the fullscreen setting, held back until the window is first activated
 
 static WINDOWPLACEMENT g_saved_place = {sizeof g_saved_place};   // the window behind fullscreen (window thread)
 
+enum { MODE_WINDOWED, MODE_BORDERLESS, MODE_EXCLUSIVE };
+static int g_mode, g_last_fullscreen = MODE_BORDERLESS;   // window thread, including F11
+static void *volatile g_exclusive_monitor;                // read by the Vulkan present thread
+
 static int is_fullscreen(HWND h) { return !(GetWindowLongW(h, GWL_STYLE) & WS_OVERLAPPEDWINDOW); }
 
-#define cfg_fullscreen gfx_cfg_fullscreen
+int gfx_window_is_fullscreen(void) { return g_hwnd && is_fullscreen(g_hwnd); }
+
+int wsys_foreground(void) { return GetForegroundWindow() == g_hwnd; }
+
+void *wsys_exclusive_monitor(void) {
+    void *monitor = plat_casp(&g_exclusive_monitor, NULL, NULL);
+    return monitor && wsys_foreground() ? monitor : NULL;
+}
+
+// A request becomes eligible for Vulkan exclusive ownership once the popup covers the entire target display.
+static void update_exclusive_monitor(HWND h) {
+    HMONITOR target = NULL;
+    if (g_mode == MODE_EXCLUSIVE && is_fullscreen(h) && !IsIconic(h)) {
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {sizeof mi};
+        RECT rect;
+        if (GetMonitorInfoW(mon, &mi) && GetWindowRect(h, &rect) && EqualRect(&mi.rcMonitor, &rect)) target = mon;
+    }
+    if (plat_xchgp(&g_exclusive_monitor, target) != target) gfx_window_mark_dirty();
+}
+
+// Windows may move a fullscreen window to a differently sized monitor (Win+Shift+Arrow or display hotplug).
+static void fit_fullscreen(HWND h) {
+    if (g_mode == MODE_WINDOWED || IsIconic(h)) return;
+    MONITORINFO mi = {sizeof mi};
+    RECT rect;
+    if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) &&
+        GetWindowRect(h, &rect) && !EqualRect(&mi.rcMonitor, &rect))
+        SetWindowPos(h, NULL, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static int cfg_window_mode(void) { return cfg_int("AC_FULLSCREEN"); }
 #define cfg_window_size gfx_cfg_window_size
 
 unsigned gfx_window_dpi(void) { return (unsigned)plat_cas32(&g_dpi, 0, 0); }
@@ -82,20 +116,26 @@ static void keep_awake(int on) {
     SetThreadExecutionState(on ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED : ES_CONTINUOUS);
 }
 
-// F11: borderless window over the whole monitor, and back to the saved window. The swapchain follows through WM_SIZE.
-// Not Alt+Enter: Enter is the Plus button (input_win.c). A background window (test runs) keeps its place behind the
-// user's windows and takes no focus.
-static void toggle_fullscreen(HWND h) {
+// Both fullscreen modes use the monitor's native rectangle. Switching between them keeps the original window placement.
+static void set_window_mode(HWND h, int mode) {
+    if (mode == g_mode) return;
     LONG style = GetWindowLongW(h, GWL_STYLE);
-    if (style & WS_OVERLAPPEDWINDOW) {
-        MONITORINFO mi = {sizeof mi};
-        if (!GetWindowPlacement(h, &g_saved_place) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi))
-            return;
+    int framed = (style & WS_OVERLAPPEDWINDOW) != 0;
+    MONITORINFO mi = {sizeof mi};
+    if (mode != MODE_WINDOWED && framed &&
+        (!GetWindowPlacement(h, &g_saved_place) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)))
+        return;
+
+    input_cursor_suspend(1);
+    int previous = g_mode;
+    g_mode = mode;   // synchronous WM_MOVE/WM_SIZE must already see the new mode
+    if (mode != MODE_EXCLUSIVE) update_exclusive_monitor(h);
+    if (mode != MODE_WINDOWED && framed) {
         SetWindowLongW(h, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED | (g_background ? SWP_NOZORDER | SWP_NOACTIVATE : 0));
-    } else {
+    } else if (mode == MODE_WINDOWED && !framed) {
         SetWindowLongW(h, GWL_STYLE, (style & ~WS_POPUP) | WND_STYLE);
         if (g_background) g_saved_place.showCmd = SW_SHOWNOACTIVATE;
         SetWindowPlacement(h, &g_saved_place);
@@ -103,23 +143,31 @@ static void toggle_fullscreen(HWND h) {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED |
                          (g_background ? SWP_NOACTIVATE : 0));
     }
+    if (!is_fullscreen(h)) g_mode = MODE_WINDOWED;
+    else if (mode == MODE_WINDOWED) g_mode = previous;
+    if (g_mode != MODE_WINDOWED) g_last_fullscreen = g_mode;
+    update_exclusive_monitor(h);
+    gfx_window_mark_dirty();   // switching exclusive <-> borderless can keep exactly the same extent
+    input_cursor_suspend(0);
 }
 
 // The window size and fullscreen state last taken from the settings (window thread). apply_settings acts on a change of
 // either value only, so a window resized by hand keeps its size when another setting changes.
 static char g_applied_size[32];
-static int g_applied_fs;
+static int g_configured_mode;
 
-static void note_applied(void) {
-    snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("AC_WINDOW_SIZE"));
-    g_applied_fs = cfg_fullscreen();
+static void note_applied(const char *size, int mode) {
+    snprintf(g_applied_size, sizeof g_applied_size, "%s", size);
+    g_configured_mode = mode;
 }
 
 // Window thread: the window takes the size and fullscreen state of the settings when they changed. In fullscreen the
 // size goes into the placement restored when fullscreen ends.
 static void apply_settings(HWND h) {
-    int size_changed = strcmp(cfg_value("AC_WINDOW_SIZE"), g_applied_size) != 0, fs = cfg_fullscreen(), fs_changed = fs != g_applied_fs;
-    note_applied();
+    const char *size = cfg_value("AC_WINDOW_SIZE");
+    int size_changed = strcmp(size, g_applied_size) != 0;
+    int mode = cfg_window_mode(), mode_changed = mode != g_configured_mode;
+    note_applied(size, mode);   // record exactly this message's snapshot before a newer request can arrive
     if (size_changed) {
         int cw, ch, ow, oh;
         cfg_window_size(&cw, &ch);
@@ -136,11 +184,7 @@ static void apply_settings(HWND h) {
             }
         }
     }
-    if (fs_changed && fs != is_fullscreen(h)) {
-        input_cursor_suspend(1);
-        toggle_fullscreen(h);
-        input_cursor_suspend(0);
-    }
+    if (mode_changed) set_window_mode(h, mode);
 }
 
 void gfx_window_apply_settings(void) {
@@ -220,26 +264,23 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_KEYDOWN:
         if (w == VK_F12 && !(l & (1 << 30))) gfx_window_f12();   // bit 30: auto-repeat
-        if (w == VK_F11 && !(l & (1 << 30))) {   // bit 30: auto-repeat
-            input_cursor_suspend(1);
-            toggle_fullscreen(h);
-            input_cursor_suspend(0);
-            cfg_set("AC_FULLSCREEN", is_fullscreen(h) ? "1" : "0");   // the menu shows it; the next start keeps it
+        if (w == VK_F11 && !(l & (1 << 30)) && !cfg_from_env("AC_FULLSCREEN")) {
+            set_window_mode(h, g_mode == MODE_WINDOWED ? g_last_fullscreen : MODE_WINDOWED);
+            cfg_set("AC_FULLSCREEN", g_mode == MODE_EXCLUSIVE ? "2" : g_mode == MODE_BORDERLESS ? "1" : "0");
+            g_configured_mode = g_mode;
             cfg_save();
-            note_applied();   // what cfg_get reads now (the environment may still override it)
         }
         break;
     case WM_APP_SETTINGS:
         apply_settings(h);
         return 0;
-    case WM_APP_FULLSCREEN:
-        if (cfg_fullscreen() && !is_fullscreen(h)) {
-            input_cursor_suspend(1);
-            toggle_fullscreen(h);
-            input_cursor_suspend(0);
-        }
-        return 0;
+    case WM_MOVE:
+        fit_fullscreen(h);
+        update_exclusive_monitor(h);
+        refresh_rate_update(h, 0);
+        break;
     case WM_SIZE:
+        update_exclusive_monitor(h);
         keep_awake(w != SIZE_MINIMIZED);
         if (w != SIZE_MINIMIZED) gfx_window_mark_dirty();
         refresh_rate_update(h, 0);
@@ -248,6 +289,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         refresh_rate_update(h, 0);
         break;
     case WM_DISPLAYCHANGE:
+        fit_fullscreen(h);
+        update_exclusive_monitor(h);
+        gfx_window_mark_dirty();
         refresh_rate_update(h, 1);
         break;
     case WM_GETDPISCALEDSIZE:   // a framed window keeps its client size in pixels on a monitor at another scale
@@ -276,17 +320,17 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_ACTIVATEAPP: {
-        int in = w != 0;
-        gfx_window_focus_changed(in);
-        if (in && g_fs_pending) {
-            g_fs_pending = 0;
-            PostMessageW(h, WM_APP_FULLSCREEN, 0, 0);
-        }
+    case WM_ACTIVATE:   // another window of this process (e.g. text entry) can also take the foreground
+        gfx_window_mark_dirty();
+        break;
+    case WM_ACTIVATEAPP:
+        gfx_window_focus_changed(w != 0);
         return 0;
-    }
     case WM_CLOSE:
+        set_window_mode(h, MODE_WINDOWED);
+        ShowWindow(h, SW_HIDE);
         gfx_window_closed();
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     }
@@ -307,11 +351,8 @@ static void window_main(void *arg) {
     int cw, ch, ow, oh;
     cfg_window_size(&cw, &ch);
     outer_size(NULL, cw, ch, &ow, &oh);
-    // The window opens behind the user's windows without taking focus: it shows the game's blank loading frames for a
-    // while, and must not cover what the player works on meanwhile. The game still counts itself in focus until the
-    // first WM_ACTIVATEAPP, so loading goes on, and keyboard input waits for the foreground (input_win.c). Its taskbar
-    // button flashes until it is brought up, and AC_FULLSCREEN waits for that first activation.
-    // AC_BACKGROUND_WINDOW=1 (test runs): no flashing, never fullscreen at start, and F11 keeps the window's place.
+    // Show the framed window without taking focus. Fullscreen then covers its monitor unless this is a background run.
+    // AC_BACKGROUND_WINDOW=1 keeps the window behind other applications at startup and across F11 toggles.
     int background = g_background = cfg_get("AC_BACKGROUND_WINDOW") && atoi(cfg_get("AC_BACKGROUND_WINDOW"));
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astral Chain Recomp", WND_STYLE, CW_USEDEFAULT, CW_USEDEFAULT, ow, oh, NULL,
                              NULL, inst, NULL);
@@ -328,22 +369,15 @@ static void window_main(void *arg) {
         plat_xchg32(&g_dpi, (int32_t)GetDpiForWindow(g_hwnd));
         outer_size(g_hwnd, cw, ch, &ow, &oh);
         SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        int mode = cfg_window_mode();
         if (!background) {
             FLASHWINFO fw = {.cbSize = sizeof fw, .hwnd = g_hwnd, .dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG};
             FlashWindowEx(&fw);
-            if (cfg_fullscreen()) {   // AC_FULLSCREEN=1: cover the monitor now, not at the first activation
-                input_cursor_suspend(1);
-                toggle_fullscreen(g_hwnd);
-                input_cursor_suspend(0);
-                MONITORINFO mi = {sizeof mi};
-                if (GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
-                    rt_log("gfx: fullscreen at start (%ldx%ld)", mi.rcMonitor.right - mi.rcMonitor.left,
-                           mi.rcMonitor.bottom - mi.rcMonitor.top);
-            } else {
-                g_fs_pending = 0;
-            }
+            set_window_mode(g_hwnd, mode);
+        } else if (mode != MODE_WINDOWED) {
+            g_last_fullscreen = mode;
         }
-        note_applied();
+        note_applied(cfg_value("AC_WINDOW_SIZE"), mode);
         refresh_rate_update(g_hwnd, 1);
         keep_awake(1);
     }

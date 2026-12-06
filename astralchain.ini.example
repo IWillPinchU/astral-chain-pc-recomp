@@ -157,9 +157,10 @@
 # frame now and then). The menu shows which one runs. Read at start. frame_generation set at start turns NVIDIA Reflex
 # on with it whatever this says.
 # low_latency = off
-# Window client area in screen pixels (640x360 to 7680x4320), and borderless fullscreen (on by default). Windows
-# display scaling does not apply: at 150% scale, 1920x1080 covers the area 1280x720 covers at 100%. F11 switches
-# fullscreen and saves it here. Changes while the game runs take effect at once.
+# Window client area in physical screen pixels (640x360 to 7680x4320).
+# Display mode: 0 = Windowed, 1 = Windowed fullscreen (default), 2 = Exclusive fullscreen
+# on Windows. If Vulkan cannot acquire the display, the menu shows the mode in use. F11 switches between
+# Windowed and the last fullscreen mode used in this session.
 # window_size = 1920x1080
 # fullscreen = 1
 # 1, the default: the game keeps running while you are in another window; the keyboard stays quiet until the window is

@@ -69,7 +69,7 @@ static char g_applied_size[32];
 static int g_applied_fs;
 
 static void note_applied(void) {
-    snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("WINDOW_SIZE"));
+    snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("AC_WINDOW_SIZE"));
     g_applied_fs = gfx_cfg_fullscreen();
 }
 
@@ -98,7 +98,7 @@ static void set_fullscreen(int on) {
 // Window thread: the window takes the size and fullscreen state of the settings when they changed. A window resized by
 // hand keeps its size when another setting changes.
 static void apply_settings(void) {
-    int size_changed = strcmp(cfg_value("WINDOW_SIZE"), g_applied_size) != 0, fs = gfx_cfg_fullscreen();
+    int size_changed = strcmp(cfg_value("AC_WINDOW_SIZE"), g_applied_size) != 0, fs = gfx_cfg_fullscreen();
     int fs_changed = fs != g_applied_fs;
     note_applied();
     if (size_changed) {
@@ -180,7 +180,7 @@ static void handle(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
         if (e->key.scancode == SDL_SCANCODE_F12 && !e->key.repeat) gfx_window_f12();
-        if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat) {
+        if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat && !cfg_from_env("AC_FULLSCREEN")) {
             set_fullscreen(!is_fullscreen());
             cfg_set("AC_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
             cfg_save();

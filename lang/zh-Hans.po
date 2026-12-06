@@ -102,13 +102,25 @@ msgctxt "UI_MENU_VERSION"
 msgid "Astral Chain Recomp %s, game %s"
 msgstr "Astral Chain Recomp %s，游戏 %s"
 
-msgctxt "UI_MENU_FULLSCREEN"
-msgid "Fullscreen"
-msgstr "全屏"
+msgctxt "UI_MENU_WINDOW_MODE"
+msgid "Window mode"
+msgstr "显示模式"
 
-msgctxt "UI_MENU_FULLSCREEN_DESC"
-msgid "Fills the screen with the game; F11 toggles it."
-msgstr "游戏铺满屏幕；按 F11 切换。"
+msgctxt "UI_MENU_WINDOW_MODE_DESC"
+msgid "F11 switches between a window and your last fullscreen mode."
+msgstr "按 F11 可在窗口模式和上次使用的全屏模式之间切换。"
+
+msgctxt "UI_MENU_WINDOWED"
+msgid "Windowed"
+msgstr "窗口"
+
+msgctxt "UI_MENU_WINDOWED_FULLSCREEN"
+msgid "Windowed fullscreen"
+msgstr "无边框全屏"
+
+msgctxt "UI_MENU_EXCLUSIVE_FULLSCREEN"
+msgid "Exclusive fullscreen"
+msgstr "独占全屏"
 
 msgctxt "UI_MENU_WINDOW_SIZE"
 msgid "Window size"

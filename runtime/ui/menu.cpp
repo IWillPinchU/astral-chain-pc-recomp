@@ -832,9 +832,28 @@ static void rows_color(void) {
     }
 }
 
+static void row_window_mode(void) {
+    static const UiTextId modes[] = {
+        UI_MENU_WINDOWED, UI_MENU_WINDOWED_FULLSCREEN,
+#ifdef _WIN32
+        UI_MENU_EXCLUSIVE_FULLSCREEN,
+#endif
+    };
+    const char *note = nullptr;
+#ifdef _WIN32
+    int actual = gfx_window_is_fullscreen() ? (gfx_window_exclusive_active() ? 2 : 1) : 0;
+    char buf[128];
+    if (actual != cfg_int("AC_FULLSCREEN")) {
+        snprintf(buf, sizeof buf, menu_text(UI_MENU_PRESENT_IN_USE), menu_text(modes[actual]));
+        note = buf;
+    }
+#endif
+    opt_choice("AC_FULLSCREEN", UI_MENU_WINDOW_MODE, modes, IM_ARRAYSIZE(modes), UI_MENU_WINDOW_MODE_DESC, note);
+}
+
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
-    opt_toggle("AC_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+    row_window_mode();
     row_window_size();
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("AC_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());

@@ -307,6 +307,78 @@ static int scaler_check(Source *s, int w, int h) {
     return ok;
 }
 
+#ifdef _WIN32
+// A foreground display test. Hold one colour while switching modes, and require actual driver
+// ownership before counting an exclusive transition. All overrides last only for this process.
+static int check_window_mode(Source *s, int fullscreen, int exclusive, const char *step) {
+    uint64_t deadline = plat_now_ns() + 3000000000ull;
+    do {
+        vk_present_image(s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_FORMAT_R8G8B8A8_UNORM,
+                         SRC_W, SRC_H, NULL);
+        if (gfx_window_is_fullscreen() == fullscreen && gfx_window_exclusive_active() == exclusive) {
+            const uint8_t *pixels;
+            int w, h, client_w, client_h;
+            VkFormat fmt;
+            wsys_client_size(&client_w, &client_h);
+            if (vk_present_captured(&pixels, &w, &h, &fmt) && w > 0 && h > 0 &&
+                w == client_w && h == client_h &&
+                (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_UNORM)) {
+                const uint8_t *center = pixels + 4 * ((size_t)(h / 2) * w + w / 2);
+                if (center[0] == 24 && center[1] == 36 && center[2] == 24) {
+                    printf("probe-window-modes: %s (%dx%d, exclusive=%d)\n", step, w, h, exclusive);
+                    return 1;
+                }
+            }
+        }
+        plat_sleep_ms(16);
+    } while (plat_now_ns() < deadline);
+    int client_w = 0, client_h = 0;
+    wsys_client_size(&client_w, &client_h);
+    fprintf(stderr, "probe-window-modes: failed at %s (setting=%d, focused=%d, foreground=%d, "
+                    "target=%p, fullscreen=%d, exclusive=%d, client=%dx%d)\n",
+            step, cfg_int("AC_FULLSCREEN"), gfx_window_focused(), wsys_foreground(),
+            wsys_exclusive_monitor(), gfx_window_is_fullscreen(), gfx_window_exclusive_active(),
+            client_w, client_h);
+    return 0;
+}
+
+int probe_window_modes(void) {
+    if (cfg_from_env("AC_FULLSCREEN")) return fail("unset AC_FULLSCREEN so the probe can change modes");
+    cfg_set("AC_FULLSCREEN", "0");
+    gfx_window_start();
+    if (!vk_ctx()) return fail("no Vulkan device");
+    Source s = {0};
+    if (!source_create(&s)) return fail("source image");
+    const float color[4] = {24.0f / 255, 36.0f / 255, 24.0f / 255, 1.0f};
+    vk_present_capture(1);
+    int ok = source_clear(&s, 1, color) && check_window_mode(&s, 0, 0, "Windowed");
+    if (ok) {
+        cfg_set("AC_FULLSCREEN", "1");
+        ok = check_window_mode(&s, 1, 0, "Windowed fullscreen");
+    }
+    if (ok) {
+        cfg_set("AC_FULLSCREEN", "2");
+        ok = check_window_mode(&s, 1, 1, "Exclusive fullscreen");
+    }
+    if (ok) {
+        wsys_probe_focus(0);
+        ok = check_window_mode(&s, 1, 0, "focus lost");
+        wsys_probe_focus(1);
+        if (ok) ok = check_window_mode(&s, 1, 1, "focus restored");
+    }
+    cfg_set("AC_FULLSCREEN", "0");
+    ok = check_window_mode(&s, 0, 0, "back to Windowed") && ok;
+    vk_present_capture(0);
+    vk_queue_lock();
+    vkDeviceWaitIdle(vk_ctx()->device);
+    vk_queue_unlock();
+    source_destroy(&s);
+    vk_mem_shutdown();
+    vk_shutdown();
+    return !ok || vk_validation_errors_total() != 0;
+}
+#endif
+
 int probe_window(void) {
     vk_hdr_off();   // the checks read 8-bit swapchain pixels
     if (!menu_font_check()) return fail("the menu's font check takes a damaged font or refuses a good one");
