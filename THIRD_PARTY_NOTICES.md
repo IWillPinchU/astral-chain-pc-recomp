@@ -1,13 +1,5 @@
 # Third-party notices
 
-## Optional Windows NVIDIA runtime download
-
-The installer does not bundle NVIDIA Streamline, DLSS, or Reflex binaries. On Windows, the optional setup checkbox (`--install-nvidia`) downloads the pinned upstream NVIDIA Streamline 2.14.16 release directly on the user's machine during installation, verifies its SHA-256 checksums, places the DLLs beside `astralchain.exe`, and extracts NVIDIA's license files into `licenses/`.
-
-The downloaded Streamline SDK carries NVIDIA's Streamline license and third-party notices, the NVIDIA RTX SDK license shipped with the DLSS runtime, and the separate NVIDIA Reflex SDK license. These terms govern the respective components. [Streamline license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) · [RTX SDK license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/external/ngx-sdk/license.txt) · [Reflex SDK license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/external/reflex-sdk-vk/reflex.license.txt)
-
-## Source components
-
 Code copied or adapted from another project is listed here with its source, the exact commit, its license, and the files it went into. Each copied file keeps its original copyright header.
 
 | Component | Source and commit | License | Used in |
@@ -126,3 +118,9 @@ folder's `licenses/` and in each component's own folder.
 | `ac_xlate` (NativeAOT linux-x64 build of `tools/xlate/`, linked with the folder's clang, lld and sysroot) | built by `tools/build_xlate.py --llvm --sysroot` | MIT | `bin/ac_xlate` |
 | AppImage type-2 runtime (static; includes libfuse and squashfuse), the AppImage's first part; appimagetool packs the folder and is not distributed | https://github.com/AppImage/type2-runtime | MIT; libfuse LGPL-2.1; squashfuse BSD-2-Clause | the AppImage header |
 | MacNativeGames shader variant list | as in the installer release row above | MIT | `data/shader_list.tsv` |
+
+## Optional Windows NVIDIA runtime download
+
+The installer does not bundle NVIDIA Streamline, DLSS, or Reflex binaries. On Windows, the optional setup checkbox (`--install-nvidia`) downloads the pinned upstream NVIDIA Streamline 2.14.16 release directly on the user's machine during installation, verifies its SHA-256 checksums, places the DLLs beside `astralchain.exe`, and extracts NVIDIA's license files into `licenses/`.
+
+The downloaded Streamline SDK carries NVIDIA's Streamline license and third-party notices, the NVIDIA RTX SDK license shipped with the DLSS runtime, and the separate NVIDIA Reflex SDK license. These terms govern the respective components. [Streamline license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) · [RTX SDK license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/external/ngx-sdk/license.txt) · [Reflex SDK license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/external/reflex-sdk-vk/reflex.license.txt)
