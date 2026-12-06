@@ -361,8 +361,12 @@ void plat_fs_sync_dir(const char *path);                  // a directory's entri
 // it, else the programs holding a file under it ("explorer.exe 1234, ..."), else an empty string. Windows refuses to
 // rename a directory with any file open under it; elsewhere out is always empty.
 void plat_fs_busy_reason(const char *dir, char *out, size_t cap);
-// cb(name, kind, size, ctx) for each entry of dir but "." and ".."; cb returns 0 to stop. The listing's error.
+// cb returns positive to continue, zero for a successful early stop, negative to reject the listing.
+// A zero result requires a complete listing or a successful early stop.
 int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx);
+// Nonblocking lock on a persistent file. Hold the returned handle until exit or plat_file_close.
+// PLAT_FS_BUSY identifies a conflicting lock. Other failures include the OS error in reason.
+int plat_fs_try_lock(const char *path, PlatFile **handle, char *reason, size_t cap);
 // An existing file for reading and, with write, writing; *err (may be NULL) gets the reason on failure.
 PlatFile *plat_fs_open(const char *path, int write, int *err);
 PlatFile *plat_fs_create(const char *path, int *err);     // a new file for writing; PLAT_FS_EXISTS when there

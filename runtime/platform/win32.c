@@ -1175,18 +1175,63 @@ int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t
     swprintf(pat, WPATH + 4, L"%ls\\*", wd);
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return fs_err(GetLastError());
-    do {
-        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-        char name[1024];
-        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) continue;
-        DWORD a = fd.dwFileAttributes;
-        int kind = a & FILE_ATTRIBUTE_REPARSE_POINT ? PLAT_FS_LINK : a & FILE_ATTRIBUTE_DIRECTORY ? PLAT_FS_DIR
-                                                                                                   : PLAT_FS_FILE;
-        if (!cb(name, kind, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, ctx)) break;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return PLAT_FS_OK;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        // Some filesystems return no wildcard matches for an existing empty directory.
+        if (err == ERROR_FILE_NOT_FOUND && plat_fs_kind(dir) == PLAT_FS_DIR) return PLAT_FS_OK;
+        return fs_err(err);
+    }
+    int result = PLAT_FS_OK;
+    for (;;) {
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) {
+            char name[1024];
+            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, fd.cFileName, -1, name, sizeof name, NULL, NULL)) {
+                result = PLAT_FS_ERROR;
+                break;
+            }
+            DWORD a = fd.dwFileAttributes;
+            int kind = a & FILE_ATTRIBUTE_REPARSE_POINT ? PLAT_FS_LINK :
+                       a & FILE_ATTRIBUTE_DIRECTORY ? PLAT_FS_DIR : PLAT_FS_FILE;
+            int next = cb(name, kind, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, ctx);
+            if (next <= 0) {
+                if (next < 0) result = PLAT_FS_ERROR;
+                break;
+            }
+        }
+        if (!FindNextFileW(h, &fd)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_NO_MORE_FILES) result = fs_err(err);
+            break;
+        }
+    }
+    if (!FindClose(h) && !result) result = fs_err(GetLastError());
+    return result;
+}
+
+int plat_fs_try_lock(const char *path, PlatFile **handle, char *reason, size_t cap) {
+    *handle = NULL;
+    wchar_t w[WPATH];
+    if (!widen(path, w, WPATH)) {
+        snprintf(reason, cap, "invalid or overlong path");
+        return PLAT_FS_ERROR;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD err;
+    if (h != INVALID_HANDLE_VALUE) {
+        OVERLAPPED at = {0};
+        if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+            *handle = (PlatFile *)h;
+            return PLAT_FS_OK;
+        }
+        err = GetLastError();
+        CloseHandle(h);
+        if (err == ERROR_LOCK_VIOLATION) return PLAT_FS_BUSY;
+    } else {
+        err = GetLastError();
+    }
+    snprintf(reason, cap, "Windows error %lu", err);
+    return PLAT_FS_ERROR;
 }
 
 static PlatFile *fs_open(const char *path, DWORD access, DWORD share, DWORD how, int *err) {

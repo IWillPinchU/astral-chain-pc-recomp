@@ -441,12 +441,18 @@ static void make_dirs(const char *dir) {
 // Holding account_lock.
 static void load_uid(void) {
     if (local.lo || local.hi) return;
-    const char *dir = rt_config()->profile;
+    const char *dir = fs_host_profile();
     char path[1100];
     make_dirs(dir);
     need(snprintf(path, sizeof path, "%s/account.uid", dir) < (int)sizeof path, "account: path too long");
     int64_t size = plat_file_size(path);
-    if (size <= 0) {
+    if (size < 0) {
+        // Probes may read an existing identity while another process holds the profile. Creation is a write:
+        // acquire the same lock as a game launch and recheck in case a previous owner already published it.
+        fs_host_lock_profile();
+        size = plat_file_size(path);
+    }
+    if (size < 0) {
         do need(plat_random(&local, sizeof local), "account: random uid");
         while (!local.lo && !local.hi);
         need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");

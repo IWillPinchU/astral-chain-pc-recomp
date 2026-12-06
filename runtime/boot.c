@@ -345,6 +345,7 @@ static void settle_resolution(void) {
 }
 
 void rt_boot(void) {
+    fs_host_lock_profile();   // all launches, including --boot, before any account or save initialization
     check_npdm();
     if (!rt_config()->shot) vk_pipeline_async_enable();   // a --shot image must not depend on build timing
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.

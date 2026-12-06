@@ -13,19 +13,17 @@
 //   <profile>/cache/<index>/           cache storage
 //
 // The save mount is journaled as on Horizon: changes go to a working copy and become the committed save atomically at
-// Commit; a crash or an Unmount before Commit leaves the previous committed save. Commit returns at once and the copy
-// runs on a background thread (section "save transactions"); fs_save_flush lets the exit paths wait for it. Paths are
-// UTF-8 (platform.h plat_fs_*).
+// Commit. A successful Commit has finished staging the complete generation. Paths are UTF-8 (platform.h plat_fs_*).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "fs.h"
+#include "game_id.h"
 #include "host.h"
 #include "platform/platform.h"
 #include "romfs_path.h"
 
-#define AC_APPLICATION_ID 0x01007300020fa000ull
 #define FILE_BASE 0x200000000ull
 #define DIR_BASE 0x300000000ull
 #define NFILES 1024
@@ -35,7 +33,7 @@
 
 enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SAVE_RO };   // M_SAVE: the working copy; M_SAVE_RO: the committed save
 
-typedef struct { int kind; char name[32]; char root[1024]; } Mount;
+typedef struct { int kind; char name[32]; char root[PATH_CAP]; } Mount;
 typedef struct { PlatFile *h; int mode, save; } File;   // h NULL = free; save: on a save-data mount
 typedef struct { char *name; int kind; uint64_t size; } Listed;
 typedef struct { Listed *e; int n, next, mode, used; } Dir;   // the directory's entries at open; used 0 = free
@@ -45,7 +43,7 @@ static File files[NFILES];
 static Dir dirs[NDIRS];
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static char profile[1024], save_root[1100], work_root[1100];
-static volatile int32_t storage_ready;
+static PlatFile *profile_lock;   // held across every mount and recovery until process exit
 
 static void need(int c, const char *m) {
     if (!c) rt_fatal("fs: %s", m);
@@ -68,14 +66,27 @@ static int listing_add(const char *name, int kind, uint64_t size, void *ctx) {
     return 1;
 }
 
-static int list_dir(const char *dir, Listing *l) {
-    *l = (Listing){0};
-    return plat_fs_list(dir, listing_add, l);
-}
-
 static void listing_free(Listed *e, int n) {
     for (int i = 0; i < n; i++) free(e[i].name);
     free(e);
+}
+
+// Probe: inject an enumeration failure after delivering one entry of the working directory.
+static const char *probe_fail_listing;
+static int listing_fail_first(const char *name, int kind, uint64_t size, void *ctx) {
+    listing_add(name, kind, size, ctx);
+    return -1;
+}
+
+static int list_dir(const char *dir, Listing *l) {
+    *l = (Listing){0};
+    int inject = probe_fail_listing && !strcmp(dir, probe_fail_listing);
+    int err = plat_fs_list(dir, inject ? listing_fail_first : listing_add, l);
+    if (err) {
+        listing_free(l->e, l->n);
+        *l = (Listing){0};
+    }
+    return err;
 }
 
 // dir/name in a malloc'd string.
@@ -93,9 +104,7 @@ static char *join(const char *dir, const char *name) {
 // (Astral Chain writes a slot's files back to back and then commits; between the files nothing is open for a moment).
 static volatile int32_t save_writers, save_dirty;
 static volatile int64_t save_changed_ns;
-static void save_wait_commit(void);
 static void save_touched(void) {
-    save_wait_commit();   // every change to save data comes here first: none lands in a commit's snapshot
     plat_xchg64(&save_changed_ns, (int64_t)plat_now_ns());
     plat_xchg32(&save_dirty, 1);
 }
@@ -134,7 +143,7 @@ static int remove_tree(const char *path) {
     int bad = 0;
     if (kind == PLAT_FS_DIR) {
         Listing l;
-        list_dir(path, &l);
+        if (list_dir(path, &l)) return -1;
         for (int i = 0; i < l.n; i++) {
             char *child = join(path, l.e[i].name);
             bad |= remove_tree(child);
@@ -150,7 +159,7 @@ static int remove_tree(const char *path) {
 // it to a staging directory, which a rename makes a finished commit, and swaps that in for the committed save:
 //
 //   <profile>/save/<uid>/          committed save: what the next start loads when no finished commit waits
-//   <profile>/save-tx/work/        working copy, the save mount's root; deleted at the last Unmount and at start
+//   <profile>/save-tx/work/        working copy, the save mount's root; validated before reuse after a clean Unmount, deleted at start
 //   <profile>/save-tx/new/         Commit's staging copy of the working copy
 //   <profile>/save-tx/ready-<n>/   a finished commit not swapped in yet: the newest save
 //   <profile>/save-tx/old/         the committed save a Commit replaced, on its way to save-backup
@@ -161,10 +170,10 @@ static int remove_tree(const char *path) {
 // the newest three. Every rename is durable (plat_fs_rename). Windows refuses (3) while any file under save/<uid> is
 // open, in this or another process (a virus scanner, Explorer's preview, a sync tool), and a folder an elevated run
 // made can refuse it too. ready-<n> then stays the newest save: later working copies are made from it, and the next
-// Commit and the next start try (3) to (5) again. The game's Commit returns 0 once the steps are queued; a thread runs
-// them (95-135 ms on the game thread before, in the 1.4.3 fight save) while every change to the working copy waits in
-// save_touched, and Unmount and the next Commit wait too. A crash in that time loses this Commit only, and a failed
-// one is logged instead of returned. The recovery rule at start (save_recover):
+// Commit and the next start try (3) to (5) again. Commit holds tx_lock against working-copy mutations and returns
+// the staging result to the caller. A failed copy leaves work available for retry until the last Unmount. Read-only
+// mounts resolve each path against the newest finished generation, including one waiting for a rename.
+// Recovery at start (save_recover):
 //   new present          an unfinished copy: deleted (rollback). An older build renamed save/<uid> away before its
 //                        finished copy: with save/<uid> and ready-<n> absent, new is that copy and becomes save/<uid>;
 //   ready-<n> present    the highest n is the newest save and (3) to (5) run (roll forward); the others are deleted;
@@ -177,7 +186,16 @@ static char tx_root[1100], backup_root[1100], new_root[1100], old_root[1100];
 static char ready_root[1100];   // the newest finished commit not swapped in, empty when none
 static unsigned ready_seq;      // the highest ready-<n> this run made or found
 static PlatMutex tx_lock = PLAT_MUTEX_INIT;   // taken before lock, never inside it
-static int save_mounts;                  // M_SAVE mounts: the working copy exists while this is above 0
+// Host paths on read-only mounts select the latest finished generation. Hold the transaction lock from path
+// selection through opening/listing the backing file, and around all changes to the mutable working tree.
+static PlatMutex *take_tx_lock(void) {
+    plat_mutex_lock(&tx_lock);
+    return &tx_lock;
+}
+static void release_tx_lock(PlatMutex **held) { plat_mutex_unlock(*held); }
+#define SAVE_TRANSACTION() __attribute__((cleanup(release_tx_lock))) PlatMutex *held_tx = take_tx_lock()
+
+static int save_mounts, work_retained;   // a clean, closed working copy may serve the next mount
 
 // Probe hook: Commit stops at its tx_crash_at-th step (from 1) and leaves the disk as a process killed there would.
 static int tx_crash_at, tx_step, tx_dead;
@@ -196,10 +214,14 @@ static int move_dir(const char *from, const char *to, int tries) {
         int e = plat_fs_rename(from, to, 1);
         if (!e) return 0;
         if (e != PLAT_FS_BUSY) return -1;
-        plat_sleep_ms(50);
+        if (i + 1 < tries) plat_sleep_ms(50);
     }
     return -1;
 }
+
+// Probe hook for a failed flush, both in guest file operations and during staging.
+static int probe_fail_flush;
+static int flush_handle(PlatFile *f) { return !probe_fail_flush && plat_file_fsync(f); }
 
 // Copy one file; the source may be open for writing (a save file the game has not closed). 0 on success.
 static int copy_file(const char *src, const char *dst, int durable, uint64_t *bytes) {
@@ -222,7 +244,7 @@ static int copy_file(const char *src, const char *dst, int durable, uint64_t *by
         at += (uint64_t)got;
         *bytes += (uint64_t)got;
     }
-    if (ok && durable) ok = plat_file_fsync(out);
+    if (ok && durable) ok = flush_handle(out);
     free(buf);
     plat_file_close(in);
     plat_file_close(out);
@@ -295,9 +317,13 @@ static int same_inode(const char *a, const char *b) {
     return same;
 }
 
-// Whether tree a holds the names and kinds of tree b and each file of it as a hard link: what copy_tree makes from a
-// working copy whose every file equals base's.
-static int same_tree(const char *a, const char *b) {
+// Compare committed generations by hard-link identity, or a retained working copy by content. A retained file
+// must also have just one link so a later write cannot change a committed generation or another file.
+static int reusable_work_file(const char *work, const char *committed) {
+    return plat_fs_links(work) == 1 && same_file(work, committed);
+}
+
+static int same_tree(const char *a, const char *b, int (*files_equal)(const char *, const char *)) {
     Listing la, lb;
     int ea = list_dir(a, &la), eb = list_dir(b, &lb);
     int same = !ea && !eb && la.n == lb.n;
@@ -309,7 +335,7 @@ static int same_tree(const char *a, const char *b) {
         same = !strcmp(la.e[i].name, lb.e[i].name) && la.e[i].kind == lb.e[i].kind && la.e[i].kind != PLAT_FS_LINK;
         if (!same) break;
         char *pa = join(a, la.e[i].name), *pb = join(b, lb.e[i].name);
-        same = la.e[i].kind == PLAT_FS_DIR ? same_tree(pa, pb) : same_inode(pa, pb);
+        same = la.e[i].kind == PLAT_FS_DIR ? same_tree(pa, pb, files_equal) : files_equal(pa, pb);
         free(pa);
         free(pb);
     }
@@ -324,7 +350,7 @@ static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
 static int backup_names(char (*names)[48]) {
     int n = 0;
     Listing l;
-    list_dir(backup_root, &l);
+    if (list_dir(backup_root, &l)) return -1;
     for (int i = 0; i < l.n; i++)
         if (l.e[i].kind == PLAT_FS_DIR && l.e[i].name[0] >= '0' && l.e[i].name[0] <= '9' && strlen(l.e[i].name) < 48 &&
             n < 64)
@@ -341,6 +367,10 @@ static void rotate_backup(void) {
     if (!exists(old_root)) return;
     static char names[64][48];
     int n = backup_names(names);
+    if (n < 0) {
+        rt_log("fs: cannot list %s; leaving the replaced save in %s", backup_root, old_root);
+        return;
+    }
     uint64_t ns = plat_unix_time_ns();
     struct tm t;
     plat_gmtime((int64_t)(ns / 1000000000u), &t);
@@ -357,8 +387,9 @@ static void rotate_backup(void) {
     }
     char *dst = join(backup_root, name);
     if (move_dir(old_root, dst, MOVE_TRIES)) {
-        rt_log("fs: cannot move the replaced save to save-backup; deleted");
-        remove_tree(old_root);
+        rt_log("fs: cannot move the replaced save to %s; leaving it in %s", backup_root, old_root);
+        free(dst);
+        return;
     }
     free(dst);
     n = backup_names(names);
@@ -373,13 +404,13 @@ static void rotate_backup(void) {
 static const char *newest_save(void) { return *ready_root ? ready_root : save_root; }
 
 // Steps (3) to (5): swap the finished commit ready_root in for the committed save. 0 on success; on failure
-// ready_root stays the newest save. (3) is tried for 200 ms only: the commit is safe in ready_root, the next Commit
-// or start tries again, and the game's next change to its save data waits for this one.
-#define SWAP_TRIES 4
+// ready_root stays the newest save. Try the initial rename once: a locked committed directory can wait until
+// the next Commit or startup without delaying the guest on a retry timer.
 static int swap_in(void) {
     if (!*ready_root) return 0;
     rotate_backup();   // an old left by a failed (5): (3) needs its name
-    if (exists(save_root) && move_dir(save_root, old_root, SWAP_TRIES)) {
+    if (exists(old_root)) return -1;
+    if (exists(save_root) && move_dir(save_root, old_root, 1)) {
         char why[512];
         plat_fs_busy_reason(save_root, why, sizeof why);
         rt_log("fs: save commit: the committed save cannot be replaced (%s); the commit waits in %s and the next "
@@ -409,7 +440,7 @@ static unsigned ready_number(const char *name) {
 // Startup: the newest finished commit into ready_root; the older ones, which it supersedes, are deleted.
 static void ready_scan(void) {
     Listing l;
-    list_dir(tx_root, &l);
+    if (list_dir(tx_root, &l)) rt_fatal("fs: cannot list %s for save recovery", tx_root);
     *ready_root = 0, ready_seq = 0;
     for (int i = 0; i < l.n; i++)
         if (l.e[i].kind == PLAT_FS_DIR && ready_number(l.e[i].name) > ready_seq) ready_seq = ready_number(l.e[i].name);
@@ -425,6 +456,7 @@ static void ready_scan(void) {
 
 // Startup: finish or roll back an interrupted Commit and drop uncommitted changes (the rule above).
 static void save_recover(void) {
+    work_retained = 0;
     const char *did = "nothing to recover";
     ready_scan();
     int has_save = exists(save_root);
@@ -453,8 +485,12 @@ static void save_recover(void) {
     rt_log("host save recovery: %s", did);
 }
 
-// The first save mount: a fresh working copy of the newest save.
+// Verify a retained copy against the newest generation. Edits made between mounts are visible on the next mount.
 static void work_create(void) {
+    if (work_retained) {
+        work_retained = 0;
+        if (plat_fs_kind(work_root) == PLAT_FS_DIR && same_tree(work_root, newest_save(), reusable_work_file)) return;
+    }
     int n = 0, linked = 0;
     uint64_t bytes = 0;
     if (remove_tree(work_root) || copy_tree(newest_save(), work_root, NULL, 0, &n, &linked, &bytes))
@@ -465,6 +501,15 @@ static void work_create(void) {
 // The last save unmount: changes no Commit took are dropped.
 static void work_discard(void) {
     if (plat_xchg32(&save_dirty, 0)) rt_log("fs: save unmounted without Commit; changes discarded");
+    else {
+        // An open file must not outlive its mount into a reused working tree. File open and close hold tx_lock.
+        int i = 0;
+        while (i < NFILES && !(files[i].h && files[i].save)) i++;
+        if (i == NFILES) {
+            work_retained = 1;
+            return;
+        }
+    }
     if (remove_tree(work_root)) rt_log("fs: save working copy not fully deleted (a file still open?)");
 }
 
@@ -482,7 +527,7 @@ static uint32_t save_commit_locked(void) {
         return FS_R_INVALID_ARGUMENT;
     }
     if (crashed()) return FS_R_INVALID_ARGUMENT;
-    if (base && linked == nfiles && same_tree(new_root, base)) {   // the game rewrote equal bytes: no save, no backup
+    if (base && linked == nfiles && same_tree(new_root, base, same_inode)) {   // the game rewrote equal bytes: no save, no backup
         remove_tree(new_root);
         plat_xchg32(&save_dirty, 0);
         int waits = swap_in();
@@ -510,65 +555,58 @@ static uint32_t save_commit_locked(void) {
     return 0;
 }
 
-// The background commit: commit_pending from the game's Commit until the thread has run save_commit_locked.
-static PlatMutex pend_lock = PLAT_MUTEX_INIT;
-static PlatCond pend_cv = PLAT_COND_INIT;
-static volatile int32_t commit_pending;
-
-static void save_wait_commit(void) {
-    if (!plat_cas32(&commit_pending, 0, 0)) return;
-    plat_mutex_lock(&pend_lock);
-    while (commit_pending) plat_cond_wait(&pend_cv, &pend_lock);
-    plat_mutex_unlock(&pend_lock);
-}
-
-void fs_save_flush(void) { save_wait_commit(); }
-
-static uint32_t commit_run(void) {
+// An exit on another thread waits for any active save transaction.
+void fs_save_flush(void) {
     plat_mutex_lock(&tx_lock);
-    uint32_t r = save_commit_locked();
-    plat_dec32(&save_writers);
     plat_mutex_unlock(&tx_lock);
-    plat_mutex_lock(&pend_lock);
-    commit_pending = 0;
-    plat_mutex_unlock(&pend_lock);
-    plat_cond_broadcast(&pend_cv);
-    return r;
 }
 
-static void commit_main(void *arg) {
-    (void)arg;
-    commit_run();
-    return;
-}
-
-static uint32_t save_commit(void) {
-    save_wait_commit();   // the previous Commit
+static uint32_t save_commit(void) {   // tx_lock held
     static int quiet;
     if (!plat_cas32(&save_dirty, 0, 0)) {
         if (!quiet++) rt_log("fs commit save: nothing changed (logged once)");
         return 0;
     }
-    plat_inc32(&save_writers);   // fs_save_busy until the thread is done
-    plat_xchg32(&commit_pending, 1);
-    if (plat_thread_spawn(commit_main, NULL, "save commit", 0)) {
-        return 0;
-    }
-    rt_log("fs: cannot start the save commit thread; committing on the game thread");
-    return commit_run();
+    plat_inc32(&save_writers);
+    uint32_t result = save_commit_locked();
+    plat_dec32(&save_writers);
+    return result;
 }
 
 // ---- storage roots
-static void storage_init(void *param) {
+const char *fs_host_profile(void) { return *profile ? profile : rt_config()->profile; }
+
+static void lock_profile(void *param) {
     (void)param;
     if (!*profile)
         need(snprintf(profile, sizeof profile, "%s", rt_config()->profile) < (int)sizeof profile, "profile path");
-    uint64_t uid[2];
     char p[PATH_CAP];
     make_dirs(profile);
-    account_uid(uid);
     snprintf(p, sizeof p, "%s/save", profile);
     make_dirs(p);
+    // save/<uid> itself moves on every commit. Its parent is stable across generations and profile path aliases.
+    char *lock_path = join(p, ".astralchain.lock");
+    char why[128];
+    int err = plat_fs_try_lock(lock_path, &profile_lock, why, sizeof why);
+    if (err == PLAT_FS_BUSY)
+        rt_fatal("fs: another process holds the save lock at %s. Close it or select a different --profile.", lock_path);
+    if (err)
+        rt_fatal("fs: cannot lock %s (%s). Check write access and filesystem lock support, or choose a writable "
+                 "--profile.", lock_path, why);
+    free(lock_path);
+}
+
+void fs_host_lock_profile(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    plat_once(&once, lock_profile, NULL);
+}
+
+static void storage_init(void *param) {
+    (void)param;
+    fs_host_lock_profile();
+    uint64_t uid[2];
+    char p[PATH_CAP];
+    account_uid(uid);
     need(snprintf(save_root, sizeof save_root, "%s/save/%016llx%016llx", profile, (unsigned long long)uid[1],
                   (unsigned long long)uid[0]) < (int)sizeof save_root, "save path");
     need(snprintf(tx_root, sizeof tx_root, "%s/save-tx", profile) < (int)sizeof tx_root, "save path");
@@ -585,7 +623,6 @@ static void storage_init(void *param) {
     make_dirs(p);
     snprintf(p, sizeof p, "%s/cache", profile);
     make_dirs(p);
-    plat_xchg32(&storage_ready, 1);
     rt_log("host save storage: %s", save_root);
     return;
 }
@@ -596,7 +633,7 @@ static void ready(void) {
 }
 
 void fs_host_set_profile(const char *dir) {
-    if (plat_cas32(&storage_ready, 0, 0)) rt_fatal("fs_host_set_profile after the first storage use");
+    if (profile_lock) rt_fatal("fs_host_set_profile after the profile was locked");
     need(dir && snprintf(profile, sizeof profile, "%s", dir) < (int)sizeof profile, "profile path");
 }
 
@@ -640,13 +677,13 @@ static uint32_t host_path_kind(const char *path, char *out, size_t cap, int *kin
     const char *colon = strchr(path, ':');
     if (!colon || colon[1] != '/') return FS_R_INVALID_PATH;
     size_t n = (size_t)(colon - path);
-    char root[1024];
+    char root[PATH_CAP];
     int k = M_FREE;
     plat_mutex_lock_shared(&lock);
     for (int i = 0; i < NMOUNTS; i++)
         if (mounts[i].kind && strlen(mounts[i].name) == n && !strncmp(mounts[i].name, path, n)) {
-            strcpy(root, mounts[i].root);
             k = mounts[i].kind;
+            strcpy(root, k == M_SAVE_RO ? newest_save() : mounts[i].root);
         }
     plat_mutex_unlock_shared(&lock);
     if (k == M_FREE) return FS_R_PATH_NOT_FOUND;
@@ -713,7 +750,8 @@ static uint8_t save_exists(uint64_t application, const uint64_t *uid) {
 // Other titles' save data (data-link bonuses) is not present on this host.
 static uint32_t mount_save_ro(const char *name, uint64_t application, const uint64_t *uid) {
     if (!save_exists(application, uid)) return FS_R_TARGET_NOT_FOUND;
-    return mount_add(name, M_SAVE_RO, save_root);
+    SAVE_TRANSACTION();
+    return mount_add(name, M_SAVE_RO, newest_save());
 }
 
 static uint32_t mount_temp(const char *name) {
@@ -760,7 +798,11 @@ static uint32_t open_cache_list(uint64_t *out) {
     char p[PATH_CAP];
     snprintf(p, sizeof p, "%s/cache", profile);
     Listing ls;
-    list_dir(p, &ls);
+    int err = list_dir(p, &ls);
+    if (err) {
+        free(l);
+        return fs_result(err);
+    }
     for (int i = 0; i < ls.n; i++) {
         char *end;
         long v = strtol(ls.e[i].name, &end, 10);
@@ -786,7 +828,6 @@ static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, i
 static void close_cache_list(uint64_t h) { free((void *)(uintptr_t)h); }
 
 static void unmount(const char *name) {
-    save_wait_commit();   // else the working copy could go before a Commit queued just now has copied it
     plat_mutex_lock(&tx_lock);
     plat_mutex_lock(&lock);
     for (int i = 0; i < NMOUNTS; i++)
@@ -808,6 +849,7 @@ static void unmount(const char *name) {
 }
 
 static uint32_t commit(const char *name) {
+    SAVE_TRANSACTION();
     int found = 0, save = 0;
     plat_mutex_lock_shared(&lock);
     for (int i = 0; i < NMOUNTS; i++)
@@ -815,11 +857,12 @@ static uint32_t commit(const char *name) {
     plat_mutex_unlock_shared(&lock);
     if (!found) return FS_R_PATH_NOT_FOUND;
     if (save) return save_commit();   // durability comes from the staging copy, not the working copy's handles
+    uint32_t result = 0;
     plat_mutex_lock_shared(&lock);
     for (int i = 0; i < NFILES; i++)
-        if (files[i].h && (files[i].mode & FS_OPEN_WRITE)) plat_file_fsync(files[i].h);
+        if (files[i].h && (files[i].mode & FS_OPEN_WRITE) && !flush_handle(files[i].h)) result = FS_R_INVALID_ARGUMENT;
     plat_mutex_unlock_shared(&lock);
-    return 0;
+    return result;
 }
 
 // ---- files
@@ -845,6 +888,7 @@ static int64_t host_read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
 
 static uint32_t open_file(uint64_t *out, const char *path, int mode) {
     if (romfs_owns(path)) return romfs_open(out, path, mode);
+    SAVE_TRANSACTION();
     fs_trace(mode & FS_OPEN_WRITE ? "write" : "read", path);
     if (!out || !(mode & (FS_OPEN_READ | FS_OPEN_WRITE)) || (mode & ~7)) return FS_R_INVALID_ARGUMENT;
     char p[PATH_CAP];
@@ -860,7 +904,7 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
     plat_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++)
         if (!files[i].h) {
-            files[i] = (File){f, mode, save_writer};
+            files[i] = (File){f, mode, kind == M_SAVE};
             *out = FILE_BASE + (uint64_t)i;
             plat_mutex_unlock(&lock);
             if (save_writer) {
@@ -898,6 +942,7 @@ static uint32_t read_exact(uint64_t h, int64_t off, void *buf, uint64_t size) {
 }
 
 static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint64_t size, const int32_t *option) {
+    SAVE_TRANSACTION();
     PlatFile *f;
     int mode;
     File *file = offset < 0 || (!buffer && size) ? NULL : file_of(h, &f, &mode);
@@ -913,7 +958,7 @@ static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint6
         if (put <= 0) rt_fatal("fs: host save write failure");
         done += (uint64_t)put;
     }
-    if (option && (*option & 1)) plat_file_fsync(f);   // WriteOptionFlag_Flush
+    if (option && (*option & 1) && !flush_handle(f)) return FS_R_INVALID_ARGUMENT;   // WriteOptionFlag_Flush
     return 0;
 }
 
@@ -927,6 +972,7 @@ static uint32_t file_size(int64_t *out, uint64_t h) {
 }
 
 static uint32_t set_file_size(uint64_t h, int64_t size) {
+    SAVE_TRANSACTION();
     PlatFile *f;
     int mode;
     File *file = size < 0 ? NULL : file_of(h, &f, &mode);
@@ -937,10 +983,11 @@ static uint32_t set_file_size(uint64_t h, int64_t size) {
 }
 
 static uint32_t flush_file(uint64_t h) {
+    SAVE_TRANSACTION();
     PlatFile *f;
     int mode;
     if (!file_of(h, &f, &mode)) return FS_R_INVALID_ARGUMENT;
-    if (mode & FS_OPEN_WRITE) plat_file_fsync(f);
+    if ((mode & FS_OPEN_WRITE) && !flush_handle(f)) return FS_R_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -949,10 +996,11 @@ static void close_file(uint64_t h) {
         romfs_close(h);
         return;
     }
+    SAVE_TRANSACTION();
     if (!file_of(h, NULL, NULL)) rt_fatal("fs: close of invalid file handle %#llx", (unsigned long long)h);
     plat_mutex_lock(&lock);
     PlatFile *f = files[h - FILE_BASE].h;
-    int save = files[h - FILE_BASE].save;
+    int save = files[h - FILE_BASE].save && (files[h - FILE_BASE].mode & FS_OPEN_WRITE);
     files[h - FILE_BASE] = (File){0};
     plat_mutex_unlock(&lock);
     plat_file_close(f);
@@ -963,6 +1011,7 @@ static void close_file(uint64_t h) {
 }
 
 static uint32_t create_file(const char *path, int64_t size) {
+    SAVE_TRANSACTION();
     char p[PATH_CAP];
     uint32_t r = save_change_path(path, p, sizeof p);
     if (r) return r;
@@ -976,6 +1025,7 @@ static uint32_t create_file(const char *path, int64_t size) {
 }
 
 static uint32_t delete_file(const char *path) {
+    SAVE_TRANSACTION();
     char p[PATH_CAP];
     uint32_t r = save_change_path(path, p, sizeof p);
     if (r) return r;
@@ -984,6 +1034,7 @@ static uint32_t delete_file(const char *path) {
 }
 
 static uint32_t rename_file(const char *from, const char *to) {
+    SAVE_TRANSACTION();
     char a[PATH_CAP], b[PATH_CAP];
     uint32_t r = save_change_path(from, a, sizeof a);
     if (!r) r = host_path(to, b, sizeof b);
@@ -996,6 +1047,7 @@ static uint32_t rename_file(const char *from, const char *to) {
 
 static uint32_t entry_type(int *out, const char *path) {
     if (romfs_owns(path)) return romfs_entry_type(out, path);
+    SAVE_TRANSACTION();
     char p[PATH_CAP];
     uint32_t r = host_path(path, p, sizeof p);
     if (r) return r;
@@ -1011,6 +1063,7 @@ typedef struct { char name[769]; uint8_t pad0[3]; int8_t type; uint8_t pad1[3]; 
 _Static_assert(sizeof(DirectoryEntry) == 0x310, "nn::fs::DirectoryEntry");
 
 static uint32_t create_directory(const char *path) {
+    SAVE_TRANSACTION();
     char p[PATH_CAP];
     uint32_t r = save_change_path(path, p, sizeof p);
     if (r) return r;
@@ -1018,6 +1071,7 @@ static uint32_t create_directory(const char *path) {
 }
 
 static uint32_t delete_recursive(const char *path) {
+    SAVE_TRANSACTION();
     char p[PATH_CAP];
     uint32_t r = save_change_path(path, p, sizeof p);
     if (r) return r;
@@ -1031,6 +1085,7 @@ static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
     if (romfs_owns(path)) {
         romfs_dir_list(path, listing_add, &l);
     } else {
+        SAVE_TRANSACTION();
         char p[PATH_CAP];
         uint32_t r = host_path(path, p, sizeof p);
         if (r) return r;
@@ -1454,12 +1509,7 @@ static void probe_restart(const uint64_t *uid) {
     CHECK(RES(S_MOUNT_SAVE, U("save"), U(uid)) == 0, "MountSaveData after a restart");
 }
 
-// Commit through the override, then wait for its background thread, as the checks read the disk next.
-static uint32_t tx_commit(void) {
-    uint32_t r = RES(S_COMMIT, U("save"));
-    fs_save_flush();
-    return r;
-}
+static uint32_t tx_commit(void) { return RES(S_COMMIT, U("save")); }
 
 #define TX_SIZE 4096
 static uint8_t tx_buf[TX_SIZE];
@@ -1524,6 +1574,44 @@ static void probe_save_tx(const uint64_t *uid) {
     CHECK(tx_write(a, 1) && tx_write(b, 1) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == 1,
           "Commit of generation 1");
 
+    // Clean mounts can reuse their independent working copy. A changed committed file with the same size,
+    // an externally linked working file, and a read handle that survived Unmount must all prevent stale reuse.
+    char *disk = join(save_root, "tx_a.sav"), *work = join(work_root, "tx_a.sav");
+    CALL(S_UNMOUNT, U("save"));
+    CHECK(work_retained && exists(work) && !same_inode(work, disk), "clean save working copy was not retained independently");
+    PlatFile *external = plat_fs_open(disk, 1, NULL);
+    memset(tx_buf, 7, sizeof tx_buf);
+    CHECK(external && plat_file_pwrite(external, tx_buf, sizeof tx_buf, 0) == sizeof tx_buf, "modify the committed fixture between mounts");
+    if (external) plat_file_close(external);
+    CHECK(!RES(S_MOUNT_SAVE, U("save"), U(uid)) && tx_read(a) == 7, "remount reused bytes from before an external edit");
+    CALL(S_UNMOUNT, U("save"));
+    if (plat_fs_unlink(work) == 0 && plat_fs_link(disk, work) == 0) {
+        CHECK(!RES(S_MOUNT_SAVE, U("save"), U(uid)) && tx_read(a) == 7 && !same_inode(work, disk),
+              "remount accepted a working file linked to committed data");
+    } else CHECK(!RES(S_MOUNT_SAVE, U("save"), U(uid)), "remount on a filesystem without hard links");
+    CHECK(!RES(S_OPEN_FILE, U(&h), U(a), FS_OPEN_READ), "keep a save reader across unmount");
+    CALL(S_UNMOUNT, U("save"));
+    CHECK(!work_retained, "working tree retained across an open save handle");
+    CALL(S_CLOSE_FILE, h);
+    CHECK(!RES(S_MOUNT_SAVE, U("save"), U(uid)) && tx_write(a, 1) && tx_commit() == 0, "restore remount fixture");
+    free(work);
+    free(disk);
+
+    // Fail after the first enumerated name, then during staging of a changed file. Both failures reach the guest,
+    // preserve every file in the prior generation, and leave the new bytes available for a retry.
+    CHECK(tx_write(a, 2), "write before injected commit failure");
+    probe_fail_listing = work_root;
+    CHECK(tx_commit() != 0 && tx_read_committed("tx_a.sav") == 1 && tx_read_committed("tx_b.sav") == 1,
+          "incomplete listing published a partial generation");
+    probe_fail_listing = NULL;
+    probe_fail_flush = 1;
+    CHECK(tx_commit() != 0 && tx_read_committed("tx_a.sav") == 1 && tx_read_committed("tx_b.sav") == 1,
+          "failed staging flush was acknowledged");
+    probe_fail_flush = 0;
+    CHECK(tx_read(a) == 2 && tx_commit() == 0 && tx_read_committed("tx_a.sav") == 2 &&
+          tx_read_committed("tx_b.sav") == 1, "retry after failed staging lost data");
+    CHECK(tx_write(a, 1) && tx_commit() == 0, "restore fixture for restart checks");
+
     // uncommitted changes: the game reads them; the committed save and the next start do not see them
     CHECK(tx_write(a, 2) && tx_write("save:/tx_c.sav", 2), "uncommitted writes");
     CHECK(tx_read(a) == 2 && tx_read("save:/tx_c.sav") == 2, "reads do not see the game's uncommitted writes");
@@ -1586,8 +1674,7 @@ static void probe_save_tx(const uint64_t *uid) {
           backup_names(backups_after) == nbefore && !memcmp(backups_before, backups_after, sizeof backups_before),
           "a Commit of unchanged bytes made a backup");
 
-    // the background commit: a write right after Commit waits for it and stays out of it; an Unmount right after
-    // Commit waits for it and keeps it
+    // A write after a successful Commit stays out of that generation; an immediate Unmount keeps the Commit.
     int queued = ++gen;
     CHECK(tx_write(a, queued) && RES(S_COMMIT, U("save")) == 0 && tx_write(a, ++gen) && tx_read(a) == gen &&
           tx_read_committed("tx_a.sav") == queued, "a write right after Commit: committed tx_a %d, expected %d",
@@ -1602,20 +1689,28 @@ static void probe_save_tx(const uint64_t *uid) {
     // Windows refuses to rename a directory with an open file under it, so the committed save cannot be swapped out.
     // The game and a restart still see every Commit, and the first start after the file is closed swaps them in.
     char *held_path = join(save_root, "tx_b.sav");
-    PlatFile *held = plat_fs_open(held_path, 0, NULL);
+    PlatFile *held = plat_file_open(held_path);
     free(held_path);
     int pending = ++gen;
     CHECK(held && tx_write(a, pending) && tx_commit() == 0, "Commit with a committed file held open");
+    CHECK(RES(S_MOUNT_SAVE_RO, U("heldro"), AC_APPLICATION_ID, U(uid)) == 0 && tx_read("heldro:/tx_a.sav") == pending,
+          "read-only mount after a deferred swap sees the latest commit");
+#ifdef _WIN32
+    CHECK(*ready_root, "open file did not defer the Windows save swap");
+#endif
     probe_restart(uid);
     CHECK(tx_read(a) == pending, "a Commit made while a committed file was held open, after a restart: tx_a %d, "
           "expected %d", tx_read(a), pending);
     pending = ++gen;
     CHECK(tx_write(a, pending) && tx_commit() == 0 && tx_read(a) == pending, "a second Commit while held open");
+    CHECK(tx_read("heldro:/tx_a.sav") == pending, "existing read-only mount across a second deferred commit");
     if (held) plat_file_close(held);
     probe_restart(uid);
     CHECK(tx_read(a) == pending && tx_read_committed("tx_a.sav") == pending && tx_read_committed("tx_b.sav") == kept,
           "the held-open Commits after the file was closed and a restart: tx_a %d, on disk %d, expected %d",
           tx_read(a), tx_read_committed("tx_a.sav"), pending);
+    CHECK(tx_read("heldro:/tx_a.sav") == pending, "read-only mount after promoting the ready directory");
+    CALL(S_UNMOUNT, U("heldro"));
     committed = pending;
 
     // the read-only mount shows the committed save and refuses changes
@@ -1629,6 +1724,25 @@ static void probe_save_tx(const uint64_t *uid) {
     printf("save tx: uncommitted writes visible to the game and dropped by a restart and by Unmount, commits kept; a "
            "crash at each of %d commit steps recovers to the old save %d times, the new one %d times, mixed %d "
            "times; %d backups\n", steps, olds, news, mixed, backups);
+}
+
+#define PROBE_LOCK_ENV "AC_PROBE_FS_LOCK_PROFILE"
+
+static void probe_profile_lock(const char *dir) {
+    char output[8192];
+    int code = plat_run_self(PROBE_LOCK_ENV, dir, output, sizeof output, 20000);
+    CHECK(code > 0 && strstr(output, "another process holds the save lock"), "competing save profile: %d %s", code, output);
+    char *other = join(dir, "independent");
+    code = plat_run_self(PROBE_LOCK_ENV, other, output, sizeof output, 20000);
+    CHECK(code == 0 && strstr(output, "child acquired save lock"), "independent save profile: %d %s", code, output);
+    // A directory in place of the lock file cannot be opened for writing, even by an elevated test runner.
+    char *bad = join(other, "save/.astralchain.lock");
+    CHECK(!plat_fs_unlink(bad) && !plat_fs_mkdir(bad), "unusable lock fixture");
+    code = plat_run_self(PROBE_LOCK_ENV, other, output, sizeof output, 20000);
+    CHECK(code > 0 && strstr(output, "cannot lock") && strstr(output, "Check write access"),
+          "unusable save lock reported as contention: %d %s", code, output);
+    free(bad);
+    free(other);
 }
 
 static void probe_storage(void) {
@@ -1657,6 +1771,7 @@ static void probe_storage(void) {
     CHECK(RES(S_MOUNT_SAVE_RO, U("other"), AC_APPLICATION_ID + 0x1000, U(uid)) == FS_R_TARGET_NOT_FOUND,
           "MountSaveDataReadOnly of another title");
     CHECK(!fs_save_busy(), "idle at start");
+    probe_profile_lock(dir);
 
     // create, write, commit
     CHECK(RES(S_CREATE_FILE, U("save:/probe.sav"), 0) == 0 && fs_save_busy(), "CreateFile");
@@ -1670,6 +1785,10 @@ static void probe_storage(void) {
           "WriteFile");
     CHECK(RES(S_FILE_SIZE, U(&size), h) == 0 && size == sizeof data, "GetFileSize after writing");
     CHECK(RES(S_READ_FILE, U(&got), h, 0, U(back), 16) == FS_R_OPEN_MODE, "ReadFile on a write-only handle");
+    probe_fail_flush = 1;
+    CHECK(RES(S_FLUSH_FILE, h) != 0 && RES(S_WRITE_FILE, h, 0, U(data), 1, U(&flush)) != 0,
+          "FlushFile and WriteOptionFlag_Flush propagate a failed flush");
+    probe_fail_flush = 0;
     CHECK(RES(S_FLUSH_FILE, h) == 0, "FlushFile");
     CHECK(fs_save_busy(), "a save file open for writing does not count as a save in progress");
     CALL(S_CLOSE_FILE, h);
@@ -1763,13 +1882,26 @@ static void probe_storage(void) {
     CHECK(RES(S_DELETE_CACHE, 3) == 0, "DeleteCacheStorage");
     CALL(S_UNMOUNT, U("save"));
 
+    plat_file_close(profile_lock);
+    profile_lock = NULL;
     int removed = !remove_tree(dir) && !exists(dir);
     CHECK(removed, "the temporary profile was not deleted");
     printf("storage: save create/write/commit/reopen, directories, rename/delete, temporary and cache storage in a "
            "temporary profile: %s; profile deleted: %s\n", failures ? "see FAIL lines" : "ok", removed ? "yes" : "no");
 }
 
+// Child of probe_storage: use the same profile selection and lock as a game launch, before touching any saves.
+static int probe_lock_child(void) {
+    char child_profile[PATH_CAP];
+    if (!plat_getenv(PROBE_LOCK_ENV, child_profile, sizeof child_profile)) return 0;
+    fs_host_set_profile(child_profile);
+    fs_host_lock_profile();
+    puts("probe-fs: child acquired save lock");
+    return 1;
+}
+
 int probe_fs(void) {
+    if (probe_lock_child()) return 0;
     fs_init();
     for (int i = 0; i < NPROBE; i++) {
         GuestFn fn = hostfn_override(probe_symbols[i]);

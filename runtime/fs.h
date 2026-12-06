@@ -52,9 +52,10 @@ const char *romfs_overlay(size_t k, const char **file, uint64_t *size, int *is_a
 void fs_trace(const char *what, const char *path);         // AC_TRACE=fs: one line per open (and per .pkz read, romfs.c)
 
 // ---- fs_host.c
+const char *fs_host_profile(void);                         // the account and save root, including the probe override
+void fs_host_lock_profile(void);                           // before any game code can read or create the account UID
 void fs_host_set_profile(const char *dir);                 // profile directory; before the first storage mount only
                                                            // (default rt_config()->profile)
 int fs_save_busy(void);                                    // a save is being written: a save file open for writing,
                                                            // or save data changed in the last 3 s and not committed
-void fs_save_flush(void);                                  // wait for a save Commit still running in the background;
-                                                           // every exit path calls it before the process ends
+void fs_save_flush(void);                                  // wait for a concurrent save transaction before exit

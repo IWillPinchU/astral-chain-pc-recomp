@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -1407,15 +1408,50 @@ void plat_fs_busy_reason(const char *dir, char *out, size_t cap) {
 int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
     DIR *d = opendir(dir);
     if (!d) return fs_err(errno);
-    for (struct dirent *e; (e = readdir(d));) {
+    int result = PLAT_FS_OK;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno) result = fs_err(errno);
+            break;
+        }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         struct stat st;
-        if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) continue;
+        if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
+            result = fs_err(errno);
+            break;
+        }
         int kind = S_ISLNK(st.st_mode) ? PLAT_FS_LINK : S_ISDIR(st.st_mode) ? PLAT_FS_DIR : PLAT_FS_FILE;
-        if (!cb(e->d_name, kind, kind == PLAT_FS_FILE ? (uint64_t)st.st_size : 0, ctx)) break;
+        int next = cb(e->d_name, kind, kind == PLAT_FS_FILE ? (uint64_t)st.st_size : 0, ctx);
+        if (next <= 0) {
+            if (next < 0) result = PLAT_FS_ERROR;
+            break;
+        }
     }
-    closedir(d);
-    return PLAT_FS_OK;
+    if (closedir(d) && !result) result = fs_err(errno);
+    return result;
+}
+
+int plat_fs_try_lock(const char *path, PlatFile **handle, char *reason, size_t cap) {
+    *handle = NULL;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+    int err;
+    if (fd >= 0) {
+        int rc;
+        do rc = flock(fd, LOCK_EX | LOCK_NB); while (rc && errno == EINTR);
+        if (!rc) {
+            *handle = (PlatFile *)(intptr_t)(fd + 1);
+            return PLAT_FS_OK;
+        }
+        err = errno;
+        close(fd);
+        if (err == EWOULDBLOCK) return PLAT_FS_BUSY;
+    } else {
+        err = errno;
+    }
+    snprintf(reason, cap, "%s", strerror(err));
+    return PLAT_FS_ERROR;
 }
 
 PlatFile *plat_fs_open(const char *path, int write, int *err) {
