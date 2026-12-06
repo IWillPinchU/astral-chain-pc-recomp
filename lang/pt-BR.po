@@ -989,6 +989,98 @@ msgctxt "UI_MENU_MOTION_DESC"
 msgid "Aiming with the controller's gyroscope."
 msgstr "Mirar com o giroscópio do controle."
 
+msgctxt "UI_MENU_MOTION_HORIZ"
+msgid "Gyro horizontal axis"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_HORIZ_DESC"
+msgid "Which rotation turns the aiming camera left and right. Roll matches the Switch game (turning while holding the controller upright like a handheld). Yaw turns horizontally when holding a gamepad flat or angled. Combined uses both. Live."
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_HORIZ_ROLL"
+msgid "Roll (original)"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_HORIZ_YAW"
+msgid "Yaw"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_HORIZ_COMBINED"
+msgid "Combined"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_SENS_PITCH"
+msgid "Gyro pitch sensitivity"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_SENS_PITCH_DESC"
+msgid "Multiplies vertical up and down gyroscope aiming speed and angle. Changes while the game runs take effect at once."
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_SENS_YAW"
+msgid "Gyro yaw sensitivity"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_SENS_YAW_DESC"
+msgid "Multiplies horizontal left and right gyroscope aiming speed and angle. Changes while the game runs take effect at once."
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_INVERT_PITCH"
+msgid "Invert gyro vertical"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_INVERT_PITCH_DESC"
+msgid "Reverses up and down gyroscope aiming."
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_INVERT_YAW"
+msgid "Invert gyro horizontal"
+msgstr ""
+
+msgctxt "UI_MENU_MOTION_INVERT_YAW_DESC"
+msgid "Reverses left and right gyroscope aiming."
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATION"
+msgid "Gyro bias calibration"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATION_DESC"
+msgid "Subtracts the controller's resting drift, measured with the calibrate row below. The measured values stay saved when this is off."
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATE"
+msgid "Calibrate gyro"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATE_DESC"
+msgid "Measures the gyroscope's resting drift and removes it. Put the controller down or hold it still for two seconds."
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATE_WAIT"
+msgid "Calibrating..."
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATED"
+msgid "%s, calibrated"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATE_FAILED"
+msgid "Calibration failed"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_CALIBRATE_MOVED"
+msgid "Controller moved: hold it still and try again"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_AUTO_BIAS"
+msgid "Gyro drift learning at rest"
+msgstr ""
+
+msgctxt "UI_MENU_GYRO_AUTO_BIAS_DESC"
+msgid "Learns the drift left in the gyro whenever the controller lies still on a table, and subtracts it. For an aim that slowly slides even after calibration. A controller held in the hand is not learned from. Experimental."
+msgstr ""
+
 msgctxt "UI_MENU_RUMBLE_STRENGTH"
 msgid "Vibration strength"
 msgstr "Intensidade da vibração"

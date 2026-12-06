@@ -283,6 +283,10 @@ static char *lang(void) {
 }
 
 static void set_env(const char *name, const char *value) { plat_setenv(name, value); }   // NULL removes it
+static void set_live(const char *name, const char *value) {
+    set_env(name, value);
+    cfg_set(name, value ? value : "");
+}
 
 static void probe_oe(void) {
     char *keep_lang = cfg_get("AC_LANG") ? strdup(cfg_get("AC_LANG")) : NULL;
@@ -552,6 +556,24 @@ static int at_rest(const MotionState *s) {
            near3(s->dir, 1, 0, 0, 0) && near3(s->dir + 3, 0, 1, 0, 0) && near3(s->dir + 6, 0, 0, 1, 0);
 }
 
+static void noisy(const double rate[3], double amp, uint32_t *seed, double out[3]) {
+    for (int i = 0; i < 3; i++) {
+        *seed = *seed * 1664525u + 1013904223u;
+        out[i] = rate[i] + amp * ((double)(*seed >> 8) / (1 << 24) * 2 - 1);
+    }
+}
+
+static double feed_for(MotionFusion *m, const double acc[3], const double rate[3], double amp, uint32_t *seed,
+                       double secs, uint64_t *t) {
+    MotionState s;
+    double g[3];
+    for (int i = 0; i < (int)(secs * 250 + 0.5); i++) {
+        noisy(rate, amp, seed, g);
+        motion_feed(m, acc, g, *t += 4000000);
+    }
+    return motion_read(m, &s, 1, *t + 1000000) == 1 ? s.angle[2] : NAN;
+}
+
 // Vibration and six-axis handles, values and states with no gamepad motion (the sensor is stopped before the reads that
 // check the rest state), the SDL -> Switch axis mapping and the sensor fusion on a private instance.
 static void probe_feedback(uint32_t pid, uint32_t style) {
@@ -616,6 +638,15 @@ static void probe_feedback(uint32_t pid, uint32_t style) {
     int upright = fabs(acc[1] + 1) < 1e-6 && gyro[1] == -1;
     CHECK(flat && upright, "SDL -> Switch axes (flat %d, upright %d)", flat, upright);
 
+    static const char *const mkeys[] = {"AC_MOTION_HORIZ",     "AC_MOTION_SENS",       "AC_MOTION_SENS_PITCH",
+                                        "AC_MOTION_SENS_YAW", "AC_MOTION_INVERT_PITCH", "AC_MOTION_INVERT_YAW"};
+    static const char *const mdefs[] = {"roll", "1", NULL, NULL, "0", "0"};
+    char *mkeep[6];
+    for (int i = 0; i < 6; i++) {
+        mkeep[i] = cfg_get(mkeys[i]) ? strdup(cfg_get(mkeys[i])) : NULL;
+        set_live(mkeys[i], mdefs[i]);
+    }
+
     // Fusion: flat, then 90 degrees a second about z for 1 s: a quarter turn, x axis now along y
     MotionFusion *m = motion_new();
     uint64_t t = 1000000000ull;
@@ -642,6 +673,141 @@ static void probe_feedback(uint32_t pid, uint32_t style) {
           near3(ms[0].dir, 1, 0, 0, 0.01),
           "fusion restart: %d states in the frame of the Start, %d after one sample (sampling %lld, angle %.4f rev)", same,
           next, (long long)ms[0].sampling, (double)ms[0].angle[2]);
+    // Gyro bias calibration on the private instance (not written to astralchain.ini)
+    const double bias[3] = {-0.031, -0.011, -0.141};
+    double g[3];
+    motion_calibrate_start(m, "probe pad", t);
+    for (int i = 0; i < 375; i++) {
+        for (int j = 0; j < 3; j++) g[j] = bias[j] + (i & 1 ? 0.01 : -0.01);
+        motion_feed(m, down, g, t += 4000000);
+    }
+    int done = motion_calib_poll(m, t);
+    for (int i = 0; i < 250; i++) motion_feed(m, down, bias, t += 4000000);
+    motion_read(m, ms, 1, t + 1000000);
+    CHECK(done == MOTION_CALIB_DONE && near3(ms[0].gyro, 0, 0, 0, 1e-4) && fabs(ms[0].angle[2]) < 1e-3 &&
+          near3(ms[0].dir, 1, 0, 0, 0.001),
+          "calibration: state %d, resting gyro %.5f %.5f %.5f rev/s, yaw %.5f rev after 1 s", done,
+          (double)ms[0].gyro[0], (double)ms[0].gyro[1], (double)ms[0].gyro[2], (double)ms[0].angle[2]);
+    motion_calibrate_start(m, "probe pad", t);
+    for (int i = 0; i < 375; i++) {
+        for (int j = 0; j < 3; j++) g[j] = bias[j] + (j == 0 && (i & 1) ? 0.2 : 0);
+        motion_feed(m, down, g, t += 4000000);
+    }
+    int moved = motion_calib_poll(m, t);
+    motion_feed(m, down, bias, t += 4000000);
+    motion_read(m, ms, 1, t + 1000000);
+    CHECK(moved == MOTION_CALIB_MOVED && near3(ms[0].gyro, 0, 0, 0, 1e-4),
+          "calibration of a moving controller: state %d, resting gyro %.5f %.5f %.5f rev/s", moved,
+          (double)ms[0].gyro[0], (double)ms[0].gyro[1], (double)ms[0].gyro[2]);
+    motion_bias_reset(m);
+    motion_calibrate_start(m, "probe pad", t);
+    int waiting = motion_calib_poll(m, t + 1000000000ull), failed = motion_calib_poll(m, t + 6000000000ull);
+    motion_feed(m, down, bias, t += 4000000);
+    motion_read(m, ms, 1, t + 1000000);
+    CHECK(waiting == MOTION_CALIB_COLLECTING && failed == MOTION_CALIB_FAILED &&
+          fabs(ms[0].gyro[2] - bias[2] / (2 * M_PI)) < 1e-6,
+          "calibration without samples: state %d after 1 s, %d after 6 s; after a reset the raw gyro passes", waiting,
+          failed);
+    MotionFusion *u = motion_new();
+    const double standing[3] = {0, -1, 0};
+    motion_feed(u, still, still, t);
+    int before = motion_read(u, ms, 16, t + 1000000);
+    motion_feed(u, standing, still, t += 4000000);
+    int first = motion_read(u, ms, 16, t + 1000000);
+    int upright_y = first == 1 && near3(ms[0].dir + 3, 0, 0, 1, 0.01);
+    for (int i = 0; i < 250; i++) motion_feed(u, down, still, t += 4000000);
+    motion_read(u, ms, 16, t + 1000000);
+    CHECK(before == 0 && upright_y && ms[0].dir[8] > 0.99,
+          "fusion start and levelling: %d states before a reading, %d after (y up %d), z up %.3f after 1 s still",
+          before, first, upright_y, (double)ms[0].dir[8]);
+
+    char *keep_auto = cfg_get("AC_GYRO_AUTO_BIAS") ? strdup(cfg_get("AC_GYRO_AUTO_BIAS")) : NULL;
+    char *keep_cal = cfg_get("AC_GYRO_CALIBRATION") ? strdup(cfg_get("AC_GYRO_CALIBRATION")) : NULL;
+    set_live("AC_GYRO_CALIBRATION", "1");
+    const double drift_b[3] = {0.02, -0.03, 0.05}, rev = 2 * M_PI;
+    uint32_t seed = 1;
+    double drift_rate[2];
+    for (int on = 0; on < 2; on++) {
+        set_live("AC_GYRO_AUTO_BIAS", on ? "1" : "0");
+        MotionFusion *d = motion_new();
+        uint64_t td = t;
+        feed_for(d, down, drift_b, 0.006, &seed, 10, &td);
+        double y0 = feed_for(d, down, drift_b, 0.006, &seed, 0.004, &td);
+        drift_rate[on] = (feed_for(d, down, drift_b, 0.006, &seed, 10, &td) - y0) * rev / 10;
+    }
+    CHECK(fabs(drift_rate[0] - drift_b[2]) < 0.002 && fabs(drift_rate[1]) < 0.001,
+          "drift at rest: yaw %.5f rad/s with gyro_auto_bias off, %.5f on (bias %.3f)", drift_rate[0], drift_rate[1],
+          drift_b[2]);
+    MotionFusion *c = motion_new();
+    uint64_t tc = t;
+    motion_calibrate_start(c, "probe pad", tc);
+    feed_for(c, down, drift_b, 0.006, &seed, 1.6, &tc);
+    int cal = motion_calib_poll(c, tc);
+    const double warm[3] = {drift_b[0], drift_b[1], drift_b[2] - 0.01};
+    double c0 = feed_for(c, down, warm, 0.006, &seed, 0.004, &tc);
+    double c_early = (feed_for(c, down, warm, 0.006, &seed, 0.5, &tc) - c0) * rev / 0.5;
+    feed_for(c, down, warm, 0.006, &seed, 10, &tc);
+    c0 = feed_for(c, down, warm, 0.006, &seed, 0.004, &tc);
+    double c_late = (feed_for(c, down, warm, 0.006, &seed, 10, &tc) - c0) * rev / 10;
+    CHECK(cal == MOTION_CALIB_DONE && fabs(c_early + 0.01) < 0.002 && fabs(c_late) < 0.001,
+          "drift after calibration: state %d, yaw %.5f rad/s right after, %.5f once learned", cal, c_early, c_late);
+    MotionFusion *h = motion_new();
+    uint64_t th = t;
+    const double pan[3] = {0, 0, 0.05};
+    double h0 = feed_for(h, down, pan, 0.03, &seed, 0.004, &th);
+    double turned = (feed_for(h, down, pan, 0.03, &seed, 10, &th) - h0) * rev;
+    CHECK(fabs(turned - 0.5) < 0.01, "slow aim in the hand: %.4f rad of the 0.5 turned", turned);
+    MotionFusion *l = motion_new();
+    uint64_t tl = t;
+    feed_for(l, standing, drift_b, 0.006, &seed, 0.004, &tl);
+    feed_for(l, down, drift_b, 0.006, &seed, 1, &tl);
+    motion_read(l, ms, 1, tl + 1000000);
+    double up_1s = ms[0].dir[8];
+    feed_for(l, down, drift_b, 0.006, &seed, 10, &tl);
+    double l0 = feed_for(l, down, drift_b, 0.006, &seed, 0.004, &tl);
+    double l_rate = (feed_for(l, down, drift_b, 0.006, &seed, 10, &tl) - l0) * rev / 10;
+    motion_read(l, ms, 1, tl + 1000000);
+    CHECK(up_1s > 0.99 && ms[0].dir[8] > 0.99999 && fabs(l_rate) < 0.001,
+          "levelling with drift: z up %.5f after 1 s, %.6f after 21 s, yaw %.5f rad/s", up_1s, (double)ms[0].dir[8],
+          l_rate);
+    printf("hid drift at rest: yaw %.5f rad/s off, %.5f on; after calibration %.5f, then %.5f; slow aim %.4f of 0.5 "
+           "rad; levelled z %.5f, yaw %.5f rad/s\n",
+           drift_rate[0], drift_rate[1], c_early, c_late, turned, up_1s, l_rate);
+    set_live("AC_GYRO_AUTO_BIAS", keep_auto);
+    set_live("AC_GYRO_CALIBRATION", keep_cal);
+    free(keep_auto);
+    free(keep_cal);
+    set_live("AC_MOTION_HORIZ", "yaw");
+    set_live("AC_MOTION_SENS", "2");
+    set_live("AC_MOTION_SENS_PITCH", NULL);
+    set_live("AC_MOTION_SENS_YAW", NULL);
+    set_live("AC_MOTION_INVERT_PITCH", "0");
+    set_live("AC_MOTION_INVERT_YAW", "0");
+    MotionFusion *hy = motion_new();
+    uint64_t thy = t;
+    motion_feed(hy, down, still, thy);
+    for (int i = 0; i < 250; i++) motion_feed(hy, down, turn, thy += 4000000);
+    int nhy = motion_read(hy, ms, 1, thy + 1000000);
+    CHECK(nhy == 1 && fabs(ms[0].angle[1] - 0.5) < 0.004 && fabs(ms[0].gyro[1] - 0.5) < 1e-6,
+          "motion horiz=yaw sens=2: angle[1]=%.4f gyro[1]=%.4f", (double)ms[0].angle[1], (double)ms[0].gyro[1]);
+    set_live("AC_MOTION_SENS_PITCH", "1.5");
+    set_live("AC_MOTION_SENS_YAW", "3");
+    set_live("AC_MOTION_INVERT_PITCH", "1");
+    set_live("AC_MOTION_INVERT_YAW", "0");
+    MotionFusion *hp = motion_new();
+    uint64_t thp = t;
+    const double xz[3] = {turn[2], 0, turn[2]};
+    motion_feed(hp, down, still, thp);
+    for (int i = 0; i < 250; i++) motion_feed(hp, down, xz, thp += 4000000);
+    int nhp = motion_read(hp, ms, 1, thp + 1000000);
+    CHECK(nhp == 1 && fabs(ms[0].angle[0] + 0.375) < 0.004 && fabs(ms[0].gyro[0] + 0.375) < 1e-6 &&
+              fabs(ms[0].angle[1] - 0.75) < 0.004 && fabs(ms[0].gyro[1] - 0.75) < 1e-6,
+          "motion split sens/invert: pitch angle=%.4f gyro=%.4f, yaw angle=%.4f gyro=%.4f",
+          (double)ms[0].angle[0], (double)ms[0].gyro[0], (double)ms[0].angle[1], (double)ms[0].gyro[1]);
+    for (int i = 0; i < 6; i++) {
+        set_live(mkeys[i], mkeep[i]);
+        free(mkeep[i]);
+    }
     printf("hid feedback: vibration handles %#x %#x, six-axis %#x, at rest when stopped; fusion quarter turn %.4f rev\n",
            vh[0], vh[1], sh[0], quarter);
 }
