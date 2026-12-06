@@ -57,6 +57,7 @@
 // Not here, tried in the contribution this comes from and left for later: NGX's UI recomposition (DLSSG.UIAlpha, the
 // HUD's coverage made by changing the HUD draws' alpha blend), which keeps the scene moving under the see-through
 // dialogue box, still to be checked against the rest of the game's UI.
+#include "vk_streamline.h"
 #include "vk_dlssg.h"
 
 #include <stdio.h>
@@ -71,7 +72,7 @@
 #include "vk_ffxfg.h"
 #include "platform/platform.h"
 
-#define MAX_GEN 5   // generated frames per game frame: NGX's MultiFrameCountMax on the RTX 50 series
+#define MAX_GEN (VK_FG_MAX_MULTIPLIER - 1)   // generated frames per game frame: NGX's MultiFrameCountMax on the RTX 50 series
 #define HDR_FMT VK_FORMAT_A2B10G10R10_UNORM_PACK32   // the pictures with an HDR10 swapchain: PQ code values
 #define HINTS 8     // NGX's "do not show" buffers, a ring: one is read back HINTS - 1 sets after it was written, when
                     // its blit (8 in flight at most, gfx_present.c) has long finished
@@ -79,6 +80,9 @@
 #define CREATE_FAILS_OFF 3   // failed feature creations in a row: off for the run
 
 typedef struct { VkImage img; VmaAllocation mem; VkImageView view; } Img;
+
+static const char *const MULTIPLIER_NAME[] = {"", "1x", "2x", "3x", "4x", "5x", "6x"};
+_Static_assert(sizeof MULTIPLIER_NAME / sizeof MULTIPLIER_NAME[0] == VK_FG_MAX_MULTIPLIER + 1, "missing multiplier label");
 
 enum { M_NONE, M_DLSS, M_FSR };   // the method making the frames between
 static const char *const METHOD_NAME[] = {"none", "NVIDIA DLSS Frame Generation", "AMD FSR 3 frame generation"};
@@ -94,6 +98,9 @@ static struct {
     int hdr;                  // this job's swapchain is HDR10: the pictures are encoded before NGX (vk_hdr_encode_fg)
     VkFormat img_fmt, img_wfmt;   // the formats the images below were made in
     Img gen[MAX_GEN], hud, real;
+    Img sl_display;           // HUD-less, including the final presentation transform, in the swapchain format
+    VkExtent2D sl_extent;
+    VkFormat sl_format;
     Img sdr, hud8;            // HDR output: the window texture and the HUD-less picture in its format (encode input)
     int fmt_ok;               // -1 not checked, else for ok_wfmt and ok_hdr
     VkFormat ok_wfmt;
@@ -111,6 +118,7 @@ static struct {
     unsigned state_logs;      // state changes logged so far
     struct { VkBuffer buf; VmaAllocation mem; void *map; int pending; } hint[HINTS];
     uint64_t sets, held;      // sets evaluated, and of those read back, the ones NGX said not to show (logged)
+    int sl_multiplier, sl_ready;   // tag inputs only after the blit recorded the HUD-less copy
     VkFgFrame fr;             // this job's inputs
     VkImage win;              // and its window texture, of pw x ph
     uint32_t pw, ph;
@@ -136,7 +144,8 @@ static int cached(uint64_t *cache, const char *key, int (*parse)(const char *)) 
 
 static int parse_setting(const char *v) {   // 0 off, 1 auto, else the multiplier (2..6)
     if (!strcmp(v, "auto")) return 1;
-    return v[0] >= '2' && v[0] <= '6' && v[1] == 'x' && !v[2] ? v[0] - '0' : 0;
+    int m = v[0] - '0';
+    return m >= 2 && m <= VK_FG_MAX_MULTIPLIER && v[1] == 'x' && !v[2] ? m : 0;
 }
 static int parse_method(const char *v) { return !strcmp(v, "dlss") ? M_DLSS : !strcmp(v, "fsr3") ? M_FSR : M_NONE; }
 
@@ -152,7 +161,7 @@ static int method_setting(void) {   // the method asked for, M_NONE: automatic
 static int method_ok(int m) {
     unsigned max;
     if (plat_cas32(&G.failed[m], 0, 0)) return 0;
-    if (m == M_DLSS) return vk_ngx_fg_caps(&max) && max;
+    if (m == M_DLSS) return vk_sl_max() > 0 || (vk_ngx_fg_caps(&max) && max);
     return m == M_FSR && vk_ffxfg_supported() && !vk_ffxfg_failed();
 }
 
@@ -166,7 +175,9 @@ static int method(void) {
 static int max_of(int m) {
     unsigned max = 0;
     if (m == M_FSR) return 2;   // FSR 3.1.4 makes one frame between two
-    if (m != M_DLSS || !vk_ngx_fg_caps(&max) || !max) return 0;
+    if (m != M_DLSS) return 0;
+    if (vk_sl_max()) return vk_sl_max();
+    if (!vk_ngx_fg_caps(&max) || !max) return 0;
     return max >= MAX_GEN ? MAX_GEN + 1 : (int)max + 1;
 }
 
@@ -178,6 +189,7 @@ int vk_dlssg_method_in_use(void) { return method(); }
 void vk_dlssg_init(void) {
     int s = setting();
     if (!s) return;
+    if (vk_sl_max()) rt_log("dlssg: Streamline Vulkan presenter selected");
 #ifdef _WIN32
     const char *model = "nvngx_dlssg.dll 310.4.0 or newer next to astralchain.exe";
 #else
@@ -187,7 +199,7 @@ void vk_dlssg_init(void) {
     rt_log("dlssg: frame generation %s, method %s; here NVIDIA DLSS Frame Generation %s%s%s, AMD FSR 3 frame generation "
            "%s; %s%s", cfg_value("AC_FRAME_GENERATION"), cfg_value("AC_FRAME_GENERATION_METHOD"),
            dlss ? "up to " : "not offered (an NVIDIA RTX 40 or newer GPU, a recent driver and ",
-           dlss ? (dlss == 2 ? "2x" : dlss == 3 ? "3x" : dlss == 4 ? "4x" : dlss == 5 ? "5x" : "6x") : model,
+           dlss ? MULTIPLIER_NAME[dlss] : model,
            dlss ? "" : ")", fsr ? "2x" : "not offered (vk_ffxfg.c logged why)",
            m ? "using " : "frame generation off: no method runs here", m ? METHOD_NAME[m] : "");
     if (!m) vk_lowlat_fg_unavailable();
@@ -259,13 +271,11 @@ static void img_free(Img *i) {
     memset(i, 0, sizeof *i);
 }
 
-static int img_make(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat f) {
+static int img_make_usage(Img *i, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage) {
     const VkCtx *c = vk_ctx();
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-                            .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (vmaCreateImage(c->vma, &ii, &ai, &i->img, &i->mem, NULL) != VK_SUCCESS) return i->img = VK_NULL_HANDLE, 0;
@@ -276,6 +286,10 @@ static int img_make(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat
         img_free(i);
         return 0;
     }
+    return 1;
+}
+
+static void img_transition(VkCommandBuffer cb, const Img *i) {
     VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -287,7 +301,6 @@ static int img_make(VkCommandBuffer cb, Img *i, uint32_t w, uint32_t h, VkFormat
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
                            .pImageMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cb, &di);
-    return 1;
 }
 
 static void barrier(VkCommandBuffer cb) {
@@ -450,25 +463,32 @@ static int ensure(VkCommandBuffer cb, int *fresh) {
     if (!G.real.img) {
         G.w = G.pw, G.h = G.ph, G.rw = f->rw, G.rh = f->rh, G.img_fmt = G.fmt, G.img_wfmt = G.wfmt, G.img_meth = G.meth;
         *fresh = 1;
-        if (!img_make(cb, &G.real, G.w, G.h, G.fmt) || !img_make(cb, &G.hud, G.w, G.h, G.fmt)) {
-            free_all(0);
+    }
+    // A failed addition must leave previously submitted images alive and the command buffer
+    // free of references to the discarded images. Only transition after the whole set exists.
+    Img *needed[4 + MAX_GEN] = {&G.real, &G.hud};
+    int count = 2;
+    if (G.hdr) {
+        needed[count++] = &G.sdr;
+        needed[count++] = &G.hud8;
+    }
+    for (int i = 0; i < G.n; i++) needed[count++] = &G.gen[i];
+    Img *created[4 + MAX_GEN];
+    int ncreated = 0;
+    for (int i = 0; i < count; i++) {
+        if (needed[i]->img) continue;
+        VkFormat fmt = needed[i] == &G.sdr || needed[i] == &G.hud8 ? G.wfmt : G.fmt;
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!img_make_usage(needed[i], G.w, G.h, fmt, usage)) {
+            for (int j = 0; j < ncreated; j++) img_free(created[j]);
             fail("image creation");
             return 0;
         }
+        created[ncreated++] = needed[i];
     }
-    if (G.hdr && !G.sdr.img &&
-        (!img_make(cb, &G.sdr, G.w, G.h, G.wfmt) || !img_make(cb, &G.hud8, G.w, G.h, G.wfmt))) {
-        free_all(0);
-        fail("image creation");
-        return 0;
-    }
-    for (int i = 0; i < G.n; i++)
-        if (!G.gen[i].img && !img_make(cb, &G.gen[i], G.w, G.h, G.fmt)) {
-            free_all(0);
-            fail("image creation");
-            return 0;
-        }
-    if (G.meth != M_DLSS) {   // FSR 3: vk_ffxfg.c makes its own images at its first evaluation
+    for (int i = 0; i < ncreated; i++) img_transition(cb, created[i]);
+    if (vk_dlssg_using_streamline() || G.meth != M_DLSS) {   // FSR 3: vk_ffxfg.c makes its own images at its first evaluation
         barrier(cb);
         return 1;
     }
@@ -577,6 +597,9 @@ static void hold(VkCommandBuffer cb, VkBuffer hint) {
 static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *fmt) {
     if (!G.armed || src != G.win) return src;
     G.armed = 0;
+    // Acquisition may have replaced the swapchain since begin(). The original game image
+    // can still be presented using its new color space. Resume FG with the next job.
+    if (G.hdr != vk_hdr_active()) return src;
     int fresh = 0;
     if (!ensure(cb, &fresh)) return src;
     const VkFgFrame *f = &G.fr;
@@ -600,6 +623,11 @@ static VkImage record(VkCommandBuffer cb, VkImage src, unsigned slot, VkFormat *
         VkImageView in[2] = {G.sdr.view, G.hud8.view}, out[2] = {G.real.view, G.hud.view};
         if (!vk_hdr_encode_fg(cb, slot, in, out, 2, G.wfmt, G.w, G.h)) return src;   // the present's encode fails too
         barrier(cb);
+    }
+    if (vk_dlssg_using_streamline()) {
+        G.sl_ready = 1;
+        if (G.hdr) *fmt = G.fmt;
+        return G.hdr ? G.real.img : src;
     }
     int reset = f->reset || fresh || !G.prev_shown || f->frame_id != G.last_id + 1;
     if (G.meth == M_FSR) {   // AMD FSR 3: the optical flow and the interpolation into the one frame between
@@ -691,7 +719,60 @@ static void log_state(int why, int n, int meth, const char *detail) {
     else rt_log("dlssg: frame generation %s%s", WHY[why], detail);
 }
 
+VkImage vk_dlssg_streamline_target(VkCommandBuffer cb, VkFormat fmt, VkExtent2D extent, const int crop[4],
+                                   const int display[4], VkImage *source) {
+    if (!G.sl_ready || !vk_sl_extent_supported(extent)) {
+        G.sl_ready = 0;
+        return VK_NULL_HANDLE;
+    }
+    if (G.sl_display.img && (G.sl_format != fmt || G.sl_extent.width != extent.width || G.sl_extent.height != extent.height)) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(vk_ctx()->device);
+        vk_queue_unlock();
+        img_free(&G.sl_display);
+    }
+    if (!G.sl_display.img) {
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (!img_make_usage(&G.sl_display, extent.width, extent.height, fmt, usage)) {
+            static int warned;
+            if (!warned++) rt_log("dlssg: could not allocate the HUD-less presentation image (%ux%u, format %d)",
+                                  extent.width, extent.height, (int)fmt);
+            G.sl_ready = 0;
+            return VK_NULL_HANDLE;
+        }
+        img_transition(cb, &G.sl_display);
+        G.sl_extent = extent;
+        G.sl_format = fmt;
+    }
+    VkFgFrame *f = &G.fr;
+    memcpy(f->display_rect, display, sizeof f->display_rect);
+    // Render and game output sizes can differ under temporal upscaling. Map both crop endpoints before rounding.
+    for (int i = 0; i < 2; i++) {
+        uint32_t output = i ? G.h : G.w, render = i ? f->rh : f->rw;
+        f->input_rect[i] = (uint32_t)(((uint64_t)crop[i] * render + output / 2) / output);
+        uint32_t end = (uint32_t)(((uint64_t)(crop[i] + crop[i + 2]) * render + output / 2) / output);
+        f->input_rect[i + 2] = end - f->input_rect[i];
+    }
+    if (!f->input_rect[2] || !f->input_rect[3] || display[2] <= 0 || display[3] <= 0) {
+        G.sl_ready = 0;
+        return VK_NULL_HANDLE;
+    }
+    *source = G.hud.img;
+    f->hudless = G.sl_display.img;
+    f->hudless_format = G.sl_format;
+    f->hw = extent.width;
+    f->hh = extent.height;
+    return G.sl_display.img;
+}
+
+int vk_dlssg_using_streamline(void) { return vk_sl_max() > 0 && G.meth == M_DLSS; }
+
+void vk_dlssg_streamline(uint64_t id) {
+    vk_sl_options(&G.fr, G.sl_display.view, G.sl_ready ? G.sl_multiplier : 0, id, setting() != 0 && method() == M_DLSS);
+}
+
 int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, uint32_t h, uint64_t period_ns) {
+    G.sl_ready = 0;
     G.armed = 0, G.made = 0, G.evaluated = 0;
     G.meth = f->on ? method() : M_NONE;
     int s = G.meth ? setting() : 0;
@@ -730,9 +811,15 @@ int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, ui
     log_state(FG_WHY_RUNS, m - 1, G.meth, hdr ? ", HDR10" : "");
     G.period_ns = period_ns;
     G.fr = *f, G.win = win, G.wfmt = fmt, G.hdr = hdr, G.fmt = hdr ? HDR_FMT : fmt, G.n = m - 1, G.pw = w, G.ph = h;
+    if (vk_dlssg_using_streamline()) { G.sl_multiplier = m; G.n = 0; }
     G.armed = 1;
     vk_present_pre_record(record);
     return G.n;
+}
+
+void vk_dlssg_show_multiplier(int multiplier) {
+    plat_xchg32(&G.shown, multiplier);
+    __atomic_store_n(&G.shown_ns, plat_now_ns(), __ATOMIC_RELAXED);
 }
 
 int vk_dlssg_end(void) {
@@ -740,10 +827,7 @@ int vk_dlssg_end(void) {
     int made = G.armed ? -1 : G.made;   // still armed: the blit did not record (no swapchain image)
     G.armed = 0;
     G.prev_shown = G.evaluated;
-    if (made > 0) {
-        plat_xchg32(&G.shown, made + 1);
-        __atomic_store_n(&G.shown_ns, plat_now_ns(), __ATOMIC_RELAXED);
-    }
+    if (made > 0) vk_dlssg_show_multiplier(made + 1);
     return made;
 }
 
@@ -758,6 +842,7 @@ int vk_dlssg_encoded(VkImage img) {
 }
 
 void vk_dlssg_release(void) {
+    img_free(&G.sl_display);
     free_all(0);
     hints_free();
     capture_free();
@@ -767,16 +852,15 @@ void vk_dlssg_release(void) {
 
 // ---------------------------------------------------------------- the menu and the overlay
 const char *vk_dlssg_running(void) {
-    static const char *const names[] = {"", "", "2x", "3x", "4x", "5x", "6x"};
     int m = plat_cas32(&G.shown, 0, 0);
     uint64_t at = __atomic_load_n(&G.shown_ns, __ATOMIC_RELAXED);
-    if (m < 2 || m > 6 || !at || plat_now_ns() - at > 250000000ull) return NULL;
-    return names[m];
+    if (m < 1 || m > VK_FG_MAX_MULTIPLIER || !at || plat_now_ns() - at > 250000000ull) return NULL;
+    return MULTIPLIER_NAME[m];
 }
 
 int vk_dlssg_choice_state(void) {
     if (!setting()) return 0;
-    if (method_setting() == M_DLSS && !vk_dlaa_wanted()) return 1;   // NGX was not loaded at start
+    if (method_setting() == M_DLSS && !vk_sl_max() && !vk_dlaa_wanted()) return 1;   // NGX was not loaded at start
     if (!method()) return 2;
     if (!vk_lowlat_fg_ok()) return 1;   // NVIDIA Reflex and frame generation's present queue: made at the next start
     if (!vk_dlaa_running()) return 3;

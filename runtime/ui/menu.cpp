@@ -72,7 +72,8 @@ extern "C" const char *vk_fsr4_missing(void);           // vk_fsr4.h: the file F
 extern "C" uint32_t gfx_shader_async_pending(void);     // gfx.h: shader translations a draw asked for, in flight
 extern "C" uint32_t vk_pipeline_inflight(void);         // vk.h: pipeline builds queued or running
 extern "C" int vk_lowlat_backend(void);                 // vk.h: 0 off, 1 Reflex, 2 Anti-Lag 2, 3 built-in
-extern "C" const char *vk_dlssg_running(void);          // vk_dlssg.h: "2x".."6x" while generated frames show, or NULL
+extern "C" const char *vk_dlssg_running(void);          // vk_dlssg.h: "2x".."6x" (or "1x" suspended) while active, or NULL
+extern "C" uint64_t vk_sl_generated_total(void);         // vk_streamline.h: extra pictures presented by the SDK
 extern "C" int vk_dlssg_choice_state(void);             // vk_dlssg.h: 0 runs, 1 restart, 2 not here, 3 no upscaler
 extern "C" int vk_dlssg_max_multiplier(void);           // vk_dlssg.h: 2..6, 0 not offered here
 extern "C" int vk_dlssg_method_offered(int m);          // vk_dlssg.h: method 1 DLSS, 2 FSR 3 runs here
@@ -1508,7 +1509,9 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         }
         g_perf_mode = m;
     }
+    static uint64_t g_perf_sl_extra;
     if (!g_perf_mode) return;
+    uint64_t sl_extra = vk_sl_generated_total();
     uint64_t d = now - g_perf_last_ns;
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = g_perf_gwin_ns = g_perf_glast_ns = 0;
@@ -1516,9 +1519,10 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         g_perf_shown_fps = 0, g_perf_fg_mult = 0;
     } else {
         g_perf_win_ns += d;
-        g_perf_frames++;
+        g_perf_frames += 1 + (int)(sl_extra - g_perf_sl_extra);
         if (d > g_perf_max_ns) g_perf_max_ns = d;
     }
+    g_perf_sl_extra = sl_extra;
     if (!t->fg_more) {
         if (g_perf_glast_ns) g_perf_gwin_ns += now - g_perf_glast_ns, g_perf_gframes++;
         g_perf_glast_ns = now;
@@ -1526,7 +1530,7 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
     if (g_perf_win_ns >= 500000000ull) {
         double shown = g_perf_frames * 1e9 / g_perf_win_ns;
         const char *fg = g_perf_gframes < g_perf_frames && g_perf_gwin_ns ? vk_dlssg_running() : nullptr;
-        g_perf_fg_mult = fg ? atoi(fg) : 0;   // "2x" .. "6x"
+        g_perf_fg_mult = fg && fg[0] >= '2' ? atoi(fg) : 0;   // "2x" .. "6x"
         g_perf_shown_fps = (float)shown;
         if (g_perf_fg_mult)   // "120 fps (60 x2 FG)": the pictures shown, then the game's own frames
             snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS_FG), shown,

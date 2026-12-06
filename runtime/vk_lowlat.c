@@ -25,6 +25,7 @@
 // that delay (16-18 ms from the pad read to the present with it at 4x, 46 ms without: docs/architecture.md). The
 // setting stays as the player left it and the menu's Low latency row says what runs; where frame generation turns out
 // not to be offered, Reflex goes off again before the first frame (vk_lowlat_fg_unavailable).
+#include "vk_streamline.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,8 +38,8 @@
 #include "vk_dlssg.h"
 #include "platform/platform.h"
 
-enum { LL_NONE, LL_REFLEX, LL_ANTILAG, LL_BUILTIN };
-static const char *const ll_name[] = {"off", "NVIDIA Reflex", "AMD Anti-Lag 2", "built-in"};
+enum { LL_NONE, LL_REFLEX, LL_ANTILAG, LL_BUILTIN, LL_STREAMLINE };
+static const char *const ll_name[] = {"off", "NVIDIA Reflex", "AMD Anti-Lag 2", "built-in", "Streamline Reflex"};
 
 static int g_backend;                 // LL_*, set by vk_lowlat_init
 static int g_on;                      // a back end runs, or AC_TRACE=latency: the frames are followed
@@ -66,7 +67,7 @@ int vk_lowlat_wants_reflex(void) {
 int vk_lowlat_wants_antilag(void) { return vk_lowlat_mode() > 0 && backend_allowed(LL_ANTILAG); }
 
 const char *vk_lowlat_backend_name(void) { return ll_name[g_backend]; }
-int vk_lowlat_backend(void) { return g_backend; }
+int vk_lowlat_backend(void) { return g_backend == LL_STREAMLINE ? LL_REFLEX : g_backend; }
 
 // ---- the frames
 #define FR_N 128
@@ -119,7 +120,7 @@ static int g_oob_ok;                  // Reflex knows the out-of-band present qu
 // frame generation is set then, so one switched on later waits for a restart where Reflex could run. Where it cannot
 // (no VK_NV_low_latency2: AMD, Intel, the Steam Deck; AC_LOW_LATENCY_BACKEND naming another back end) it runs at once.
 int vk_lowlat_fg_ok(void) {
-    if (g_backend == LL_REFLEX) return g_oob_ok;
+    if (g_backend == LL_REFLEX) return g_oob_ok || (vk_sl_active() && vk_dlssg_set_at_start());
     return vk_dlssg_set_at_start() || !vk_reflex_possible() || !backend_allowed(LL_REFLEX);
 }
 static VkSemaphore g_sem;             // Reflex: the timeline semaphore its sleep signals
@@ -135,6 +136,7 @@ static uint32_t g_min_us;
 static uint64_t g_last_pid;           // the last present ID presented (present lock): present IDs only go up
 
 static void marker(VkLatencyMarkerNV m, uint64_t id) {
+    if (g_backend == LL_STREAMLINE) { vk_sl_marker(m, id); return; }
     if (g_backend != LL_REFLEX || !id) return;
     plat_mutex_lock_shared(&sc_lock);
     if (g_sc) {
@@ -372,6 +374,7 @@ void lowlat_acquire(int image) {
     if (!g_on) return;
     uint64_t slept = 0, t0 = perf_begin(), id = __atomic_load_n(&g_next, __ATOMIC_RELAXED) + 1;
     switch (g_backend) {
+    case LL_STREAMLINE: vk_sl_sleep(id); break;
     case LL_REFLEX: reflex_sleep(); break;
     case LL_ANTILAG: antilag_update(); break;
     case LL_BUILTIN: builtin_sleep(id); break;
@@ -429,7 +432,7 @@ void lowlat_present(int image, uint64_t slot, uint64_t period) {
 // vk_sync.c, before a submission: Reflex's frame ID for it, and RENDERSUBMIT_START at the frame's first recorded
 // submission (a later one would move the start of its render submission past the work before it).
 const void *vk_lowlat_submit_info(VkLatencySubmissionPresentIdNV *s, int recorded) {
-    if (g_backend != LL_REFLEX) return NULL;
+    if (g_backend != LL_REFLEX && g_backend != LL_STREAMLINE) return NULL;
     static uint64_t started;   // the last frame whose RENDERSUBMIT_START was sent
     *s = (VkLatencySubmissionPresentIdNV){.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV,
                                           .presentID = submit_id()};
@@ -437,12 +440,12 @@ const void *vk_lowlat_submit_info(VkLatencySubmissionPresentIdNV *s, int recorde
         __atomic_store_n(&started, s->presentID, __ATOMIC_RELAXED);
         marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, s->presentID);
     }
-    return s->presentID ? s : NULL;
+    return g_backend == LL_REFLEX && s->presentID ? s : NULL;
 }
 
 // After it: RENDERSUBMIT_END, at every recorded submission; the frame's last one counts.
 void vk_lowlat_submit_done(const VkLatencySubmissionPresentIdNV *s, int recorded) {
-    if (g_backend == LL_REFLEX && recorded && s->presentID) marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, s->presentID);
+    if ((g_backend == LL_REFLEX || g_backend == LL_STREAMLINE) && recorded && s->presentID) marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, s->presentID);
 }
 
 // gfx_present.c create_swapchain (present lock held): the new swapchain, before the old one goes away.
@@ -464,6 +467,7 @@ void vk_lowlat_swapchain(VkSwapchainKHR sc) {
 // flip_locked (present lock held), around vkQueuePresentKHR. id: the frame of the blit presented, 0 for none.
 const void *vk_lowlat_flip_begin(uint64_t id, VkPresentIdKHR *pi, uint64_t *pid) {
     *pid = 0;
+    if (g_backend == LL_STREAMLINE) { *pid = id; marker(VK_LATENCY_MARKER_PRESENT_START_NV, id); return NULL; }
     if (g_backend != LL_REFLEX) return NULL;
     reflex_mode_apply();   // the pacer's period may have changed (a held cutscene)
     *pid = id > g_last_pid ? id : g_last_pid + 1;
@@ -484,6 +488,13 @@ void vk_lowlat_flip_end(uint64_t id, uint64_t pid) {
 void vk_lowlat_init(VkCtx *c) {
     int mode = vk_lowlat_mode();
     g_backend = LL_NONE;
+    if (vk_sl_reflex()) {
+        g_backend = LL_STREAMLINE;
+        g_on = 1;
+        g_for_fg = !mode;
+        rt_log("lowlat: Streamline Reflex owns latency markers and sleep (%s)", vk_sl_reflex() == 2 ? "on + boost" : "on");
+        return;
+    }
     if (c->has_nv_low_latency2) {   // enabled for the setting, or for frame generation (vk_lowlat_wants_reflex)
         p_set_mode = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(c->device, "vkSetLatencySleepModeNV");
         p_sleep = (PFN_vkLatencySleepNV)vkGetDeviceProcAddr(c->device, "vkLatencySleepNV");
@@ -528,6 +539,10 @@ void vk_lowlat_init(VkCtx *c) {
 // starts with low latency off).
 void vk_lowlat_fg_unavailable(void) {
     if (!g_for_fg) return;
+    if (g_backend == LL_STREAMLINE) {
+        vk_sl_disable_reflex();
+        if (vk_sl_reflex()) return;
+    }
     g_for_fg = 0;
     g_backend = LL_NONE;
     g_on = (rt_trace & RT_TRACE_LATENCY) != 0;

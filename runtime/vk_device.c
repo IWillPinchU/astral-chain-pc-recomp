@@ -2,6 +2,7 @@
 // Ported from LAS Recomp, runtime/nvn/vulkan/device.c:33-330
 // (https://github.com/peiikai/LASRecomp @ da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai),
 // without SDL. The VMA implementation is runtime/vk_vma.cpp (VMA is C++ only).
+#include "vk_streamline.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,7 +102,8 @@ static int create_instance(void) {
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
     rdoc_init();
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.instance);
+    vk_sl_init();
+    VkResult r = vk_wsi.CreateInstance(&ci, NULL, &g_vk.instance);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateInstance failed (%d); is a Vulkan 1.3 driver installed?", (int)r); return 0; }
     g_vk.validation = validate;
     if (validate) {
@@ -154,10 +156,10 @@ static int name_has(const char *s, const char *sub) {
 // AC_GPU_NAME (case-insensitive part of the name) overrides.
 static int pick_device(void) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_vk.instance, &n, NULL);
+    vk_wsi.EnumeratePhysicalDevices(g_vk.instance, &n, NULL);
     if (!n) { rt_log("vk: no Vulkan device"); return 0; }
     VkPhysicalDevice *pd = calloc(n, sizeof *pd);
-    vkEnumeratePhysicalDevices(g_vk.instance, &n, pd);
+    vk_wsi.EnumeratePhysicalDevices(g_vk.instance, &n, pd);
     const char *e = cfg_get("AC_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
     const char *name = cfg_get("AC_GPU_NAME");
@@ -424,7 +426,8 @@ static int create_device(void) {
         VkQueueFamilyProperties *qf = nf ? calloc(nf, sizeof *qf) : NULL;
         if (qf) {
             vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, qf);
-            if (g_vk.gfx_family < nf && qf[g_vk.gfx_family].queueCount >= 2) ngfx = 2;
+            if (g_vk.gfx_family < nf && qf[g_vk.gfx_family].queueCount >= 2 &&
+                qf[g_vk.gfx_family].queueCount - 2 >= vk_sl_reserved_queues()) ngfx = 2;
             free(qf);
         }
     }
@@ -439,7 +442,7 @@ static int create_device(void) {
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    VkResult r = vk_wsi.CreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     free(c);
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
@@ -472,6 +475,7 @@ static int create_device(void) {
         return 0;
     }
     vk_crumbs_init(&g_vk);
+    vk_sl_device(vk_lowlat_wants_reflex() ? (vk_lowlat_mode() == 2 ? 2 : 1) : 0);
     vk_lowlat_init(&g_vk);
     return 1;
 }
@@ -498,6 +502,7 @@ static void destroy_all(void) {
     if (g_vk.instance) vkDestroyInstance(g_vk.instance, NULL);
     g_errors_total += g_vk.validation_errors;
     memset(&g_vk, 0, sizeof g_vk);
+    vk_sl_shutdown();
 }
 
 long vk_validation_errors_total(void) { return g_errors_total + (g_ready ? g_vk.validation_errors : 0); }

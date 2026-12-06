@@ -26,6 +26,7 @@
 // The tonemap's approach follows ShortFuse's RenoDX (github.com/clshortfuse/renodx, MIT): grade in SDR, then restore
 // the highlights by a luminance ratio; the code is ours.
 #include "vk.h"
+#include "vk_streamline.h"
 
 #include <math.h>
 #include <string.h>
@@ -358,7 +359,8 @@ int vk_hdr_surface_format(const VkSurfaceFormatKHR *f, uint32_t n, VkSurfaceForm
 void vk_hdr_metadata(VkSwapchainKHR sc, int new_sc) {
     static unsigned sent = ~0u;
     VkCtx *c = vk_ctx();
-    if (!c->has_hdr_metadata || (!new_sc && cfg_version() == sent)) return;
+    // Streamline does not wrap vkSetHdrMetadataEXT and sc may be a proxy swapchain handle.
+    if (!c->has_hdr_metadata || vk_sl_active() || (!new_sc && cfg_version() == sent)) return;
     sent = cfg_version();
     PFN_vkSetHdrMetadataEXT set = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(c->device, "vkSetHdrMetadataEXT");
     if (!set) return;

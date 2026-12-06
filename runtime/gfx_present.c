@@ -27,13 +27,14 @@
 #include "ui/menu.h"
 #include "vk.h"
 #include "vk_dlssg.h"
+#include "vk_streamline.h"
 
 // Blits in flight, each with its command buffer, fence and acquire semaphore: 2, or 8 while frame generation
 // (vk_dlssg.c) is set, since it presents up to four pictures per game frame: with 2, every other blit waited for the
 // one before it, which the GPU runs after the game's next frame. Without it the present keeps 2, so it runs no further
 // ahead of the GPU than before. A slot is reused only after its fence, so the count can change between two blits.
 // vk_color.c, vk_fsr.c and vk_hdr.c keep 8 slots of their own (slot % 8).
-#define FRAMES 8
+#define FRAMES VK_PRESENT_FENCE_SLOTS
 #define FRAMES_PLAIN 2
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
@@ -156,6 +157,7 @@ static int g_cap_w, g_cap_h, g_cap_valid;
 static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
 static uint32_t g_flip_idx;
 static uint64_t g_blit_lid, g_flip_lid;   // the low-latency frame (vk_lowlat.c) of the next blit and of the waiting present
+static int g_flip_game;                   // the pending image belongs to the game present thread
 static int g_blit_oob, g_flip_oob;        // the same for the out-of-band queue (vk_present_fg)
 static int g_blit_more;                   // the next blit shows a further picture of a game frame (vk_present_fg)
 
@@ -303,6 +305,12 @@ static void flip_locked(void) {
     if (!g_flip_on) return;
     g_flip_on = 0;
     if (!g_sc) return;
+    int sl_fg = vk_dlssg_using_streamline();
+    if (vk_sl_max()) {
+        if (g_flip_game) vk_dlssg_streamline(g_flip_lid);
+        else vk_sl_options(NULL, VK_NULL_HANDLE, 0, 0, 1);
+    }
+    g_flip_game = 0;
     VkPresentIdKHR pid_info;
     uint64_t pid;
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -312,8 +320,12 @@ static void flip_locked(void) {
     // frame generation's frames from the out-of-band queue (vk_device.c), which only this thread uses, under g_pl
     VkQueue oob = g_flip_oob ? vk_oob_present_queue() : VK_NULL_HANDLE;
     if (!oob) vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(oob ? oob : vk_ctx()->gfx_queue, &pi);
+    VkResult r = vk_wsi.QueuePresentKHR(oob ? oob : vk_ctx()->gfx_queue, &pi);
     if (!oob) vk_queue_unlock();
+    if (sl_fg) {
+        int shown = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ? vk_sl_presented() : 0;
+        vk_dlssg_show_multiplier(shown);
+    }
     g_flip_oob = 0;
     vk_lowlat_flip_end(g_flip_lid, pid);
     g_flip_lid = 0;
@@ -328,6 +340,18 @@ static void free_capture(void) {
     g_cap_ptr = NULL;
     g_cap_size = 0;
     g_cap_valid = 0;
+}
+
+// g_pl serializes pending flips. The queue lock excludes host submissions while the device drains
+// and Streamline releases the old swapchain's allocations before replacement or teardown.
+static int prepare_swapchain_release(VkCtx *c) {
+    if (g_sc && vk_sl_max()) vk_sl_options(NULL, VK_NULL_HANDLE, 0, 0, 1);
+    VkResult r = vkDeviceWaitIdle(c->device);
+    if (r != VK_SUCCESS) {
+        vk_device_fault_report(r);
+        return 0;
+    }
+    return !g_sc || vk_sl_release_swapchain();
 }
 
 // Returns 1 with a usable swapchain, 0 when the window has no area (minimised). Called with g_pl held.
@@ -362,7 +386,10 @@ static int create_swapchain(void) {
     if (count > 8) count = 8;
 
     vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
+    if (!prepare_swapchain_release(c)) {
+        vk_queue_unlock();
+        return 0;
+    }
     VkSwapchainKHR old = g_sc;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
@@ -374,7 +401,7 @@ static int create_swapchain(void) {
         .oldSwapchain = old};
     VkSwapchainLatencyCreateInfoNV lat;
     vk_lowlat_swapchain_info(&lat, &ci);   // Reflex: the swapchain takes part in the driver's latency sleep
-    VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
+    VkResult r = vk_wsi.CreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
     if (r != VK_SUCCESS) {
         rt_log("gfx: vkCreateSwapchainKHR failed (%d)", (int)r);
         g_sc = old;
@@ -387,15 +414,20 @@ static int create_swapchain(void) {
         g_sc_view[i] = VK_NULL_HANDLE;
     }
     vk_lowlat_swapchain(g_sc);   // before the old one goes: the markers name the new one from here on
-    if (old) vkDestroySwapchainKHR(c->device, old, NULL);
+    if (old) vk_wsi.DestroySwapchainKHR(c->device, old, NULL);
     g_sc_fmt = sf.format;
     g_sc_hdr = hdr;
     vk_hdr_set_active(hdr);
     if (hdr) vk_hdr_metadata(g_sc, 1);
     g_sc_ext = ext;
     res_wide_window(ext.width, ext.height);
-    g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    uint32_t image_count = 0;
+    VkResult images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, NULL);
+    if (images_result == VK_SUCCESS && image_count && image_count <= MAX_IMAGES)
+        images_result = vk_wsi.GetSwapchainImagesKHR(c->device, g_sc, &image_count, g_sc_img);
+    if (images_result != VK_SUCCESS || !image_count || image_count > MAX_IMAGES)
+        rt_fatal("gfx: swapchain image enumeration failed (%d, count %u)", (int)images_result, image_count);
+    g_sc_n = image_count;
     static VkExtent2D logged_ext;
     if (logged_ext.width != ext.width || logged_ext.height != ext.height) {
         logged_ext = ext;
@@ -656,6 +688,48 @@ void vk_present_fg(int oob, int more) {
     plat_rmutex_unlock(&g_pl);
 }
 
+// Apply the final scene color adjustment, scaling and sharpening to a transfer destination.
+// The active picture has the same crop and display rectangle in the visible and HUD-less outputs.
+static int record_window_picture(VkCommandBuffer cb, unsigned slot, VkImage dst, VkImage src, VkFormat fmt,
+                                 int general, int pq, int w, int h, const int rect[4], const int to[4]) {
+    int none = src == VK_NULL_HANDLE, cw = rect[2], ch = rect[3];
+    if (none || to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
+        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    // Colour adjustment (AC_COLOR_*, vk_color.c), or on an HDR10 swapchain the PQ encode (vk_hdr.c; the adjustment is
+    // for SDR): a copy of the crop takes the game image's place below. Frame generation's pictures on an HDR10
+    // swapchain hold PQ code values already (vk_dlssg.c encodes before NGX): they go out as they are.
+    VkImage graded = !general || pq || none ? VK_NULL_HANDLE
+                     : g_sc_hdr     ? vk_hdr_encode(cb, slot, src, fmt, rect)
+                                    : vk_color_record(cb, slot, src, fmt, rect);
+    const int grect[4] = {0, 0, cw, ch};
+    VkImage psrc = graded ? graded : src;
+    VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
+    const int *prect = graded ? grect : rect;
+    // FSR (AC_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
+    int fsr = general && !none ? vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to) : 0;
+    if (!fsr && !none) {
+        if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
+            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkImageBlit region = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{prect[0], prect[1], 0}, {prect[0] + cw, prect[1] + ch, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
+        vkCmdBlitImage(cb, psrc, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+        if (general)   // later submissions that write the source wait for the blit's read
+            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+    }
+    return fsr == 2 ? 3 : fsr ? 2 : vk_fsr_presharp_copied() ? 4 : cw != to[2] || ch != to[3];
+}
+
 // src VK_NULL_HANDLE (gfx_boot_screen): no game picture, the window is cleared to black under the overlay.
 static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
     int general = layout == VK_IMAGE_LAYOUT_GENERAL, none = src == VK_NULL_HANDLE;
@@ -674,11 +748,11 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         goto out;
     }
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    VkResult r = vk_wsi.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
-        r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+        r = vk_wsi.AcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
     vk_device_fault_report(r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;     // lost, not ready: skip the frame
@@ -717,7 +791,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     vkBeginCommandBuffer(cb, &bi);
     uint64_t crumb = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     vk_crumb(cb, VK_CRUMB_PRESENT, crumb);
-    if (g_pre_record && general) {   // frame generation (vk_dlssg.c): its evaluations, and the frame shown in src's place
+    int prepare_fg = defer && g_pre_record && general;
+    if (prepare_fg) {   // frame generation (vk_dlssg.c): its evaluations, and the frame shown in src's place
         VkImage (*fn)(VkCommandBuffer, VkImage, unsigned, VkFormat *) = g_pre_record;
         g_pre_record = NULL;
         src = fn(cb, src, slot, &fmt);
@@ -729,43 +804,21 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
     if (general) log_picture(cw, ch, to);
-    if (none || to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
-        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
-        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-        sync_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    }
-    // Colour adjustment (AC_COLOR_*, vk_color.c), or on an HDR10 swapchain the PQ encode (vk_hdr.c; the adjustment is
-    // for SDR): a copy of the crop takes the game image's place below. Frame generation's pictures on an HDR10
-    // swapchain hold PQ code values already (vk_dlssg.c encodes before NGX): they go out as they are.
+    // Frame generation's pictures on an HDR10 swapchain hold PQ code values already (vk_dlssg.c encodes before NGX).
     int pq = general && g_sc_hdr && vk_dlssg_encoded(src);
     if (pq) vk_hdr_set_scene(VK_NULL_HANDLE, VK_FORMAT_UNDEFINED);   // the encode that would have read it
-    VkImage graded = !general || pq || none ? VK_NULL_HANDLE
-                     : g_sc_hdr     ? vk_hdr_encode(cb, slot, src, fmt, rect)
-                                    : vk_color_record(cb, slot, src, fmt, rect);
-    const int grect[4] = {0, 0, cw, ch};
-    VkImage psrc = graded ? graded : src;
-    VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
-    const int *prect = graded ? grect : rect;
-    // FSR (AC_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
-    int fsr = general && !none ? vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to) : 0;
-    g_scaler = fsr == 2 ? 3 : fsr ? 2 : vk_fsr_presharp_copied() ? 4 : cw != to[2] || ch != to[3];
-    if (!fsr && !none) {
-        if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
-            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                         VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkImageBlit region = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{prect[0], prect[1], 0}, {prect[0] + cw, prect[1] + ch, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
-        vkCmdBlitImage(cb, psrc, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
-        if (general)   // later submissions that write the source wait for the blit's read
-            sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
-                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+    VkImage hud_source;
+    VkImage hud_dst = prepare_fg ? vk_dlssg_streamline_target(cb, g_sc_fmt, g_sc_ext, rect, to, &hud_source) : VK_NULL_HANDLE;
+    if (hud_dst) {
+        sync_barrier(cb, hud_dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        record_window_picture(cb, slot + FRAMES, hud_dst, hud_source, fmt, 1, pq, w, h, rect, to);
+        sync_barrier(cb, hud_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
     }
+    g_scaler = record_window_picture(cb, slot, dst, src, fmt, general, pq, w, h, rect, to);
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -831,6 +884,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         g_flip_idx = idx;
         g_flip_lid = g_blit_lid;   // the present carries the frame of its blit
         g_blit_lid = 0;
+        g_flip_game = defer;
         g_flip_oob = g_blit_oob;
         g_blit_oob = g_blit_more = 0;
         if (!defer) flip_locked();
@@ -899,9 +953,10 @@ void gfx_window_release_vk(void) {
     plat_rmutex_lock(&g_pl);
     if (c && g_started) {
         vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
+        prepare_swapchain_release(c);
         vk_queue_unlock();
         g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
+        g_flip_game = 0;
         menu_vk_release();
         vk_fsr_release();
         vk_color_release();
@@ -921,8 +976,11 @@ void gfx_window_release_vk(void) {
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         vk_lowlat_swapchain(VK_NULL_HANDLE);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
-        if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
+        if (g_sc) vk_wsi.DestroySwapchainKHR(c->device, g_sc, NULL);
+        if (g_surface) {
+            PFN_vkDestroySurfaceKHR destroy = (PFN_vkDestroySurfaceKHR)vk_wsi.GetInstanceProcAddr(c->instance, "vkDestroySurfaceKHR");
+            (destroy ? destroy : vkDestroySurfaceKHR)(c->instance, g_surface, NULL);
+        }
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }

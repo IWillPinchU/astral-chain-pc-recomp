@@ -54,7 +54,7 @@ static const char *const known[] = {
     "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RSTICK_DEADZONE", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SHADER_CACHE",
     "SHADER_INDICATOR", "SHADER_MEMO", "SHADOW", "SHADOW_RANGE", "SHADOW_RES", "SHADOW_SCALE", "SHADOW_SNAP", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR",
     "SHOTS_FULL", "SKIP_FS", "SKIP_VS", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPIN_SLEEP_US", "SPLIT_DRAWS", "SPLIT_US", "STICK_DEADZONE", "STICK_SENS",
-    "SWKBD_ANSWER",
+    "STREAMLINE_FG", "SWKBD_ANSWER",
     "SWKBD_TEST", "TARGET_COMPRESSION", "TEST_AUDIO_STALL", "TEST_BOOT_SHOT", "TEST_FREEZE", "TEST_HITCH", "TEST_PAD", "TEST_PREPARE_SHADERS", "TEST_PREWARM_MS", "TEX_ALIAS", "TEX_CACHE_MB", "TEX_MEMO", "TEX_MIP_SKIP", "TEX_PREFETCH", "TEX_VRAM_PRESSURE", "TIMER_1MS", "TRACE", "TRIGGER_THRESHOLD", "UBO_DEDUPE", "UBO_SNAPSHOT", "UPSCALER", "UPSCALER_PREWARM", "UPSCALING", "UPSCALING_FAIL",
     "UPSCALING_QUALITY", "VERIFY_MIB", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LIMIT_MIB", "VS_OUTS",
@@ -78,7 +78,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"COLOR_GAMMA", "display"}, {"HDR", "display"}, {"HDR_PEAK_NITS", "display"}, {"HDR_GAME_NITS", "display"},
     {"HDR_UI_NITS", "display"}, {"HDR_HUE", "display"}, {"SHADOW_RES", "display"},
     {"ANTI_ALIASING", "display"}, {"UPSCALING", "display"}, {"UPSCALING_QUALITY", "display"}, {"DLAA", "display"},
-    {"FRAME_GENERATION", "display"}, {"FRAME_GENERATION_METHOD", "display"},
+    {"FRAME_GENERATION", "display"}, {"FRAME_GENERATION_METHOD", "display"}, {"STREAMLINE_FG", "display"},
     {"DLSS", "display"}, {"XESS", "display"},
     {"DEVICE_PROFILE", "display"}, {"DECK_RES_MIGRATED", "display"}, {"DECK_AA_MIGRATED", "display"}, {"ASPECT_MIGRATED", "display"}, {"ASSUME_FOCUS", "display"},
     {"ASSUME_FOCUS_MIGRATED", "display"},
@@ -140,6 +140,8 @@ static const CfgMeta metas[] = {
     {"FRAME_GENERATION", "off", "off|auto|2x|3x|4x", LIVE},
     // vk_dlssg.c: automatic takes NVIDIA DLSS where NGX offers it, else AMD FSR 3 (vk_ffxfg.c, 2x); live between them
     {"FRAME_GENERATION_METHOD", "auto", "auto|dlss|fsr3", LIVE},
+    // vk_streamline.cpp: Windows-only NVIDIA Streamline DLSS-G + Reflex presenter (opt-in, off by default)
+    {"STREAMLINE_FG", "0", "0|1", RESTART},
     {"ASPECT", "wide", "fit|stretch|wide", LIVE}, {"FOV", "100", "70..140", LIVE},
     {"DRAW_DISTANCE", "100", "100..400", LIVE},   // resolution.c res_drawdist_live: on what loads after a change
     {"ANISO", "auto", "auto|game|2|4|8|16", RESTART},   // vk_texture.c sampler_features

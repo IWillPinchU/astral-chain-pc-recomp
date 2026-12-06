@@ -169,9 +169,16 @@ def gib(n):
     return f'{n / 1e9:.1f}'
 
 
+def mb(n):
+    """Bytes as decimal megabytes with one digit."""
+    return f'{n / 1e6:.1f}'
+
+
 def amount(cat, done, total, unit):
-    """'6.0 / 16.0 GB', '120 / 4000 files'..., the progress of a phase whose size is known."""
+    """'6.0 / 16.0 GB', '138.0 / 276.0 MB', '120 / 4000 files'..., the progress of a phase whose size is known."""
     if unit == 'bytes':
+        if total < 1_000_000_000:
+            return cat('ui.amount_mb', done=mb(done or 0), total=mb(total))
         return cat('ui.amount_bytes', done=gib(done or 0), total=gib(total))
     id = f'ui.amount_{unit}'
     return cat(id if cat.has(id) else 'ui.amount_other', done=done or 0, total=total, unit=unit or '')
@@ -346,6 +353,7 @@ class Form:
     lang: str = ''
     dest: str = ''
     mode: str = INSTALL   # the screen the player chose: INSTALL (a first install) or UPDATE (an existing folder)
+    install_nvidia: bool = False
 
     def folder(self):
         return inspect_folder(self.dest)
@@ -414,6 +422,8 @@ class Form:
             cmd += ['--temp', str(temp)]
         if verify_hashes:
             cmd.append('--verify')
+        if self.install_nvidia:
+            cmd.append('--install-nvidia')
         if accept_version:   # the window's "Continue anyway" after a version mismatch
             cmd.append('--accept-unknown-version')
         return cmd

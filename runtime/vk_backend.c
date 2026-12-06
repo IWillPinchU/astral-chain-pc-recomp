@@ -33,6 +33,7 @@
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_dlssg.h"
+#include "vk_streamline.h"
 
 #define WEAK __attribute__((weak))
 
@@ -107,10 +108,15 @@ static void present_main(void *arg) {
         // the frame is on the GPU up to that value; with frame generation up to its own work, since its blit waits for
         // the presents of the frame before (the built-in sleep would take that wait for the frame's work and never sleep)
         vk_lowlat_frame_gpu(j.lid, made >= 0 && j.work ? j.work : f);
-        plat_mutex_lock(&pl);
-        busy = 0;
-        plat_cond_broadcast(&pcv);
-        plat_mutex_unlock(&pl);
+        // Streamline reads this frame's tagged inputs at present. Keep replay behind the flip
+        // so the next frame cannot overwrite them before its work is queued.
+        int wait_for_tags = vk_dlssg_using_streamline();
+        if (!wait_for_tags) {
+            plat_mutex_lock(&pl);
+            busy = 0;
+            plat_cond_broadcast(&pcv);
+            plat_mutex_unlock(&pl);
+        }
         uint64_t t0 = kern_now_ns();
         if (made < 0) {
             wait_until(j.at);
@@ -146,6 +152,7 @@ static void present_main(void *arg) {
         last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
         plat_mutex_lock(&pl);
+        if (wait_for_tags) { busy = 0; plat_cond_broadcast(&pcv); }
     }
     return;
 }

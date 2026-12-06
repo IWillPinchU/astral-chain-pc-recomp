@@ -1,5 +1,6 @@
 """Command line: python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
                                      [--root DIR] [--temp DIR] [--verify] [--progress-lines]
+                                     [--install-nvidia]
 
 A first install needs every option: the base game (1.0.0) and the update NSP (1.0.1). On a folder with
 astralchain-install.json (resume after a cancel or failure, or update with a newer release) only --dest is needed:
@@ -84,6 +85,8 @@ def build_parser():
                          'the game may not run')
     ap.add_argument('--progress-lines', action='store_true',
                     help='print "progress <0..1> <text>" lines instead of JSON events, for a launcher')
+    ap.add_argument('--install-nvidia', action='store_true',
+                    help='download and install NVIDIA Streamline, DLSS, and Reflex DLLs (Windows only)')
     return ap
 
 

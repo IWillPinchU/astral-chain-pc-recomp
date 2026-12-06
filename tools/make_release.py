@@ -121,8 +121,9 @@ TOOLS_FILES = ['build_game.py', 'build_shaders.py', 'check_content.py', 'exefs_p
 TOOLS_DIRS = ['data']   # data/: the expected hashes of the base game and the update, pgo/ the profiles
 RUNTIME_SUFFIXES = {'.h', '.inc', '.ico'}   # .ico: the installer window icon
 # runtime/ folders whose headers no install-side compile reads: ffx-vk-linux is built into libffx_vk_linux.so here, and
-# the Linux release ships that library (bin/), not its sources
-RUNTIME_SKIP = ('third_party/ffx-vk-linux',)
+# the Linux release ships that library (bin/), not its sources; third_party/streamline is only read by vk_streamline.cpp
+# when building libacrt*.a
+RUNTIME_SKIP = ('third_party/ffx-vk-linux', 'third_party/streamline')
 
 
 def runtime_files():

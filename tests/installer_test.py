@@ -5,6 +5,7 @@ uses: progress lines, --lang auto and recomplauncher.json. No game files, no too
 
 Run: .venv\Scripts\python tests/installer_test.py
 """
+import hashlib
 import io
 import json
 import os
@@ -15,12 +16,15 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from installer import cli, ini, runner, state, steps  # noqa: E402
+from installer import cli, guilogic, ini, nvidia, runner, state, steps  # noqa: E402
 from installer import layout as layouts  # noqa: E402
 from installer.events import Reporter  # noqa: E402
 from installer.layout import Layout  # noqa: E402
@@ -358,6 +362,7 @@ class CleanupTest(unittest.TestCase):
         self.expected = {'romfs': {'size': len(image), 'sha256': digest}}
         self.ctx = SimpleNamespace(reporter=Reporter(out=io.StringIO(), log_path=base / 'x.log'), dest=self.dest,
                                    temp=temp, cache=self.dest / 'build-cache', lang='en-US', state={},
+                                   options=SimpleNamespace(install_nvidia=False),
                                    layout=SimpleNamespace(ini_example=ROOT / 'astralchain.ini.example', dev=False,
                                                           python=base / 'python' / 'python.exe', root=base / 'release',
                                                           lang=base / 'release' / 'lang'))
@@ -378,6 +383,122 @@ class CleanupTest(unittest.TestCase):
 
     def test_intact_romfs_passes(self):
         self.assertEqual(self.run_cleanup(), 'ok')
+
+    @staticmethod
+    def _zip_bytes(entries):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            for member, payload in entries.items():
+                z.writestr(member, payload)
+        return buf.getvalue()
+
+    @staticmethod
+    def _fake_urlopen(routes):
+        class Response:
+            def __init__(self, payload):
+                self.stream = io.BytesIO(payload)
+                self.status = 200
+                self.headers = {'Content-Length': str(len(payload))}
+
+            def read(self, n=-1):
+                return self.stream.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def open_url(req, timeout=60):
+            url = req.full_url if hasattr(req, 'full_url') else req
+            val = routes[url]
+            if isinstance(val, Exception):
+                raise val
+            return Response(val)
+
+        return open_url
+
+    def _mock_nvidia_archive(self):
+        sl_dlls = {name: f'payload:{name}'.encode() for name in nvidia.STREAMLINE_DLLS}
+        sl_entries = {f'bin/x64/{name}': data for name, data in sl_dlls.items()}
+        for member, _ in nvidia.STREAMLINE_LICENSES:
+            sl_entries[member] = f'license:{member}'.encode()
+        sl_zip = self._zip_bytes(sl_entries)
+        sl_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in sl_dlls.items()}
+        return {
+            'sl_dlls': sl_dlls,
+            'sl_zip': sl_zip,
+            'sl_zip_hash': hashlib.sha256(sl_zip).hexdigest(),
+            'sl_hashes': sl_hashes,
+        }
+
+    def test_nvidia_streamline_install_keeps_fg_and_dlss_off(self):
+        mock_data = self._mock_nvidia_archive()
+        self.ctx.options.install_nvidia = True
+        calls = []
+        opener = self._fake_urlopen({nvidia.STREAMLINE_URL: mock_data['sl_zip']})
+
+        def tracked_open(req, timeout=60):
+            calls.append(req.full_url)
+            return opener(req, timeout=timeout)
+
+        with patch.multiple(nvidia, STREAMLINE_SHA256=mock_data['sl_zip_hash'],
+                            STREAMLINE_DLLS=mock_data['sl_hashes']), \
+             patch.object(nvidia.urllib.request, 'urlopen', side_effect=tracked_open):
+            self.assertEqual(self.run_cleanup(), 'ok')
+            self.assertEqual(calls, [nvidia.STREAMLINE_URL])
+            for name, data in mock_data['sl_dlls'].items():
+                self.assertEqual((self.dest / name).read_bytes(), data)
+            for member, filename in nvidia.STREAMLINE_LICENSES:
+                self.assertEqual((self.dest / 'licenses' / filename).read_bytes(), f'license:{member}'.encode())
+
+            ini_lines = [line.strip() for line in (self.dest / 'astralchain.ini').read_text(encoding='utf-8').splitlines()
+                         if line.strip() and not line.lstrip().startswith(('#', ';', '['))]
+            for key in ('upscaling', 'upscaling_quality', 'frame_generation', 'frame_generation_method', 'streamline_fg'):
+                self.assertFalse(any(line.startswith(key) for line in ini_lines), f'unexpected active {key} in {ini_lines}')
+
+            # Second run with intact DLLs skips downloading.
+            calls.clear()
+            self.assertEqual(self.run_cleanup(), 'ok')
+            self.assertEqual(calls, [])
+
+            # Damaged or missing DLL triggers Streamline repair.
+            (self.dest / 'sl.dlss_g.dll').write_bytes(b'damaged')
+            (self.dest / 'NvLowLatencyVk.dll').unlink()
+            self.assertEqual(self.run_cleanup(), 'ok')
+            self.assertEqual(calls, [nvidia.STREAMLINE_URL])
+            for name, data in mock_data['sl_dlls'].items():
+                self.assertEqual((self.dest / name).read_bytes(), data)
+
+    def test_nvidia_download_failure_and_checksum_mismatch_fail_cleanup(self):
+        mock_data = self._mock_nvidia_archive()
+        self.ctx.options.install_nvidia = True
+        with patch.object(nvidia.urllib.request, 'urlopen',
+                          side_effect=self._fake_urlopen({nvidia.STREAMLINE_URL: urllib.error.URLError('offline')})):
+            self.assertEqual(self.run_cleanup(), 'cleanup.nvidia_failed')
+
+        with patch.multiple(nvidia, STREAMLINE_SHA256='0' * 64), \
+             patch.object(nvidia.urllib.request, 'urlopen',
+                          side_effect=self._fake_urlopen({nvidia.STREAMLINE_URL: mock_data['sl_zip']})):
+            self.assertEqual(self.run_cleanup(), 'cleanup.nvidia_failed')
+
+    def test_non_windows_rejects_nvidia_option(self):
+        options = SimpleNamespace(install_nvidia=True, lang='en-US')
+        ctx = SimpleNamespace(layout=SimpleNamespace(missing=lambda cpu='v3': [], dev=True),
+                              reporter=self.ctx.reporter, dest=self.dest / 'new', temp=self.ctx.temp,
+                              mode='install', options=options, cpu='v3')
+        with patch.object(layouts, 'WIN', False), patch.object(steps, 'TOOLS_IMPORT_ERROR', None):
+            with self.assertRaises(steps.InstallError) as caught:
+                steps.Check().run(ctx)
+        self.assertEqual(caught.exception.id, 'check.nvidia_windows_only')
+
+    def test_nvidia_gui_helpers(self):
+        cat = guilogic.Catalog('en')
+        self.assertEqual(guilogic.amount(cat, 138_000_000, nvidia.STREAMLINE_ARCHIVE_BYTES, 'bytes'), '138.0 / 276.0 MB')
+        self.assertEqual(guilogic.amount(cat, 6_000_000_000, 16_000_000_000, 'bytes'), '6.0 / 16.0 GB')
+        form = guilogic.Form(dest=str(self.dest), install_nvidia=True)
+        self.assertIn('--install-nvidia', form.command('python'))
+        self.assertTrue(cli.build_parser().parse_args(['--dest', str(self.dest), '--install-nvidia']).install_nvidia)
 
     def test_removes_the_scratch_and_writes_rebuild_command(self):
         (self.ctx.temp / 'check').mkdir()

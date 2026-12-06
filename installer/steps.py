@@ -28,10 +28,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import zipfile
 from pathlib import Path
 
 from . import ini
+from . import layout as layouts
 from . import lifeline
+from . import nvidia
 from .layout import EXE, SUPPORTED, running_appimage, version_tag
 from .runner import InstallError, Step
 
@@ -415,6 +419,8 @@ class Check(Step):
         own = (ctx.temp, *ctx.temp.parents)   # a temp folder inside the install folder (installer/cli.py) is ours
         if ctx.mode == 'install' and dest.is_dir() and any(p not in own for p in dest.iterdir()):
             raise InstallError('check.dest_not_empty', path=str(dest))
+        if getattr(ctx.options, 'install_nvidia', False) and not layouts.WIN:
+            raise InstallError('check.nvidia_windows_only')
         lang = requested_lang(ctx)
         if not lang:
             raise InstallError('check.lang_missing')
@@ -566,6 +572,9 @@ class Check(Step):
             temp_need += TEMP_NEED      # the ExeFS trees the version check extracts
         if ctx.will_run('lift') or ctx.will_run('compile'):
             dest_need += BUILD_NEED     # the generated C and the objects are in the install folder's build-cache
+        if getattr(ctx.options, 'install_nvidia', False) and not nvidia.streamline_current(ctx.dest):
+            temp_need += nvidia.STREAMLINE_ARCHIVE_BYTES
+            dest_need += nvidia.STREAMLINE_UNPACKED_BYTES
         dest_free, dest_dev = free_bytes(ctx.dest)
         temp_free, temp_dev = free_bytes(ctx.temp)
         ctx.reporter.log(f'space: install folder needs {dest_need / GiB:.1f} GiB of {dest_free / GiB:.1f} free, '
@@ -1055,6 +1064,15 @@ class Cleanup(Step):
 
     def run(self, ctx):
         rep, dest = ctx.reporter, ctx.dest
+        if getattr(ctx.options, 'install_nvidia', False):
+            rep.progress('cleanup', 'nvidia', force=True)
+            try:
+                nvidia.install_streamline(
+                    dest, ctx.temp,
+                    progress=lambda d, t: rep.progress('cleanup', 'nvidia', d, t, 'bytes'),
+                )
+            except (OSError, urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError) as e:
+                raise InstallError('cleanup.nvidia_failed', detail=str(e)) from None
         rep.progress('cleanup', 'ini', force=True)
         try:
             ini.write(dest, ctx.lang, ctx.layout.ini_example)
@@ -1079,7 +1097,7 @@ class Cleanup(Step):
             remove(stale)
         # The temp folder itself goes once the reporter closed its log (installer/cli.py finish_temp): the generated C,
         # the objects and the logs live in build-cache/.
-        for name in ('check', 'expected-install.json'):
+        for name in ('check', 'expected-install.json', 'downloads'):
             remove(ctx.temp / name)
         romfs_problem(dest / 'romfs', expected_game(ctx))
         write_rebuild_command(ctx)

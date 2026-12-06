@@ -5,6 +5,8 @@
 #pragma once
 #include "vk.h"
 
+#define VK_FG_MAX_MULTIPLIER 6
+
 // What one game frame gives frame generation, taken on the replay thread when the game presents it (vk_backend.c
 // present_image), while the frame's images still hold that frame: the temporal upscaler's part (vk_dlaa_fg_inputs)
 // and the HUD-less scene (vk_hdr_present_source). Matrices are row-major for row vectors (v * M), NGX's convention,
@@ -25,6 +27,7 @@ typedef struct VkFgFrame {
     VkImage hudless;                       // the scene the game's last pass copied into the window texture, before the
     VkFormat hudless_format;               // HUD (float, the window's size or smaller with its shape)
     uint32_t hw, hh;
+    uint32_t display_rect[4], input_rect[4];   // Streamline: x, y, width, height in swapchain and render pixels
     float jitter[2];                       // the scene's jitter, render pixels
     float view_to_clip[16], clip_to_view[16], clip_to_prev[16], prev_to_clip[16];
     float cam_pos[3], cam_up[3], cam_right[3], cam_fwd[3];
@@ -50,6 +53,11 @@ void vk_dlssg_collect(VkFgFrame *f);
 // or a call failed), still at frame generation's delayed time; -1: the blit recorded nothing (no swapchain image).
 // vk_dlssg_image(k): generated frame k (1..n), or 0 the game's frame as it was then (a copy: the game may draw into
 // its window texture again meanwhile).
+// The HUD-less scene after the same window transform as the real backbuffer. The caller records that transform.
+VkImage vk_dlssg_streamline_target(VkCommandBuffer cb, VkFormat fmt, VkExtent2D extent, const int crop[4],
+                                   const int display[4], VkImage *source);
+int vk_dlssg_using_streamline(void);
+void vk_dlssg_streamline(uint64_t id);
 int vk_dlssg_begin(const VkFgFrame *f, VkImage win, VkFormat fmt, uint32_t w, uint32_t h, uint64_t period_ns);
 int vk_dlssg_end(void);
 VkImage vk_dlssg_image(int k);
@@ -58,10 +66,11 @@ VkFormat vk_dlssg_format(void);       // of vk_dlssg_image's images: the window 
 // present's PQ encode already
 int vk_dlssg_encoded(VkImage img);
 void vk_dlssg_release(void);          // vk_dlaa_release, the device idle, before NGX shuts down
-// For the menu and the overlay: the multiplier in use ("2x" .. "6x") while generated frames were shown in the last
-// presents, else NULL. vk_dlssg_choice_state: 0 runs or can, 1 after a restart (NGX was not loaded at start), 2 not
-// here (no NVIDIA GPU or driver with it, its library missing, or it failed), 3 waits for a temporal upscaler.
+// For the menu and the overlay: the multiplier in use ("2x" .. "6x", or "1x" for a suspended external provider) while
+// generated frames were shown in the last presents, else NULL. vk_dlssg_choice_state: 0 runs or can, 1 after a restart
+// (NGX was not loaded at start), 2 not here (no NVIDIA GPU or driver with it, its library missing, or it failed), 3 waits for a temporal upscaler.
 const char *vk_dlssg_running(void);
+void vk_dlssg_show_multiplier(int multiplier);   // actual pictures presented for a rendered frame
 int vk_dlssg_choice_state(void);
 int vk_dlssg_max_multiplier(void);    // 2 .. 6 for the method in use (NGX's MultiFrameCountMax, FSR 3 2); 0 none
 // The methods for the menu: 1 DLSS, 2 FSR 3. Whether one runs here (offered, not failed), and the one in use (0 none).

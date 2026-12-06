@@ -329,6 +329,12 @@
 # A method that fails is turned off for the run; auto then goes on with the other one. Changes apply at once.
 # frame_generation_method = auto
 
+# Optional Windows NVIDIA Streamline presenter (requires Streamline, DLSS-G, and Reflex DLLs beside astralchain.exe,
+# either installed optionally during setup or placed manually). When enabled, Streamline provides DLSS Frame Generation
+# and Reflex latency pacing; FSR 3 upscaling can still supply its inputs. If unavailable, frame generation falls back to
+# the native frame_generation_method path. Takes effect after restart.
+# streamline_fg = 0
+
 # HDR output: hdr = 1 sends the picture as HDR10 (needs HDR on in Windows, "Use HDR", or a Wayland compositor with
 # colour management; without it the picture stays SDR). The game's tonemap keeps highlights up to hdr_peak_nits (your
 # display's peak); hdr_game_nits is the picture's white (paper white, 203 is the HDR reference) and hdr_ui_nits the

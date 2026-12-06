@@ -88,6 +88,7 @@ class App:
         self.bound = []                  # (widget, option, id, params) retranslated on a language switch
         # base, update, keys: shared by both forms; dest: the first install's folder; update_dest: the installed folder
         self.vars = {n: tk.StringVar() for n in ('base', 'update', 'keys', 'dest', 'update_dest')}
+        self.nvidia_vars = {INSTALL: tk.BooleanVar(value=False), UPDATE: tk.BooleanVar(value=False)}
         self.lang_vars = {INSTALL: tk.StringVar(), UPDATE: tk.StringVar()}
         self.lang_codes = {INSTALL: default_game_language(ui_lang), UPDATE: default_game_language(ui_lang)}
         self.lang_boxes = {}
@@ -349,6 +350,20 @@ class App:
         self.lang_boxes[mode] = box
         box.configure(values=[self.lang_label(c) for c in ini.LANGUAGES])
 
+    def build_optional_downloads(self, parent, mode, row=None):
+        if os.name != 'nt':
+            return
+        box = ttk.Frame(parent)
+        if row is None:
+            box.pack(fill='x', pady=(self.px(12), 0))
+        else:
+            box.grid(row=row, column=0, columnspan=4, sticky='ew', pady=(self.px(12), 0))
+        self.label(box, 'ui.section_optional', style='Section.TLabel').pack(anchor='w')
+        nv = ttk.Checkbutton(box, variable=self.nvidia_vars[mode])
+        self.bind_text(nv, 'text', 'ui.opt_nvidia')
+        nv.pack(anchor='w', pady=(self.px(4), 0))
+        self.wrapped(box, 'ui.opt_downloads_hint', style='Muted.TLabel').pack(anchor='w', pady=(self.px(2), 0))
+
     def build_install(self):
         f, bar = self.screen_frame('ui.choice_install')
         self.install_button = self.button(bar, 'ui.do_install', self.start, style='Big.TButton', default='active')
@@ -373,6 +388,7 @@ class App:
         self.dest_hint = self.wrapped(grid, width=WRAP - 180, style='Muted.TLabel')
         self.dest_hint.grid(row=10, column=1, columnspan=3, sticky='w', pady=(self.px(1), self.px(2)))
         self.lang_row(grid, 11, INSTALL)
+        self.build_optional_downloads(f, INSTALL)
 
         # A problem the player can fix in one click (the folder holds an installation: update it) gets a button.
         self.install_error_row = ttk.Frame(f)
@@ -404,6 +420,7 @@ class App:
         self.update_lang_frame.pack(fill='x', pady=(self.px(8), 0))
         self.update_lang_frame.columnconfigure(1, weight=1)
         self.lang_row(self.update_lang_frame, 0, UPDATE)
+        self.build_optional_downloads(self.update_lang_frame, UPDATE, row=1)
 
         # The game files, shown only when the installation must extract the game again.
         self.update_files = ttk.Frame(f)
@@ -491,13 +508,15 @@ class App:
 
     def form(self, mode=None):
         mode = mode or self.mode
+        install_nvidia = self.nvidia_vars[mode].get()
         if mode == UPDATE:
             files = self.update_files_shown()
             return Form(base=self.vars['base'].get() if files else '', update=self.vars['update'].get() if files else '',
                         keys=self.vars['keys'].get() if files else '', lang=self.selected_lang(UPDATE),
-                        dest=self.vars['update_dest'].get(), mode=UPDATE)
+                        dest=self.vars['update_dest'].get(), mode=UPDATE, install_nvidia=install_nvidia)
         return Form(base=self.vars['base'].get(), update=self.vars['update'].get(), keys=self.vars['keys'].get(),
-                    lang=self.selected_lang(INSTALL), dest=self.vars['dest'].get(), mode=INSTALL)
+                    lang=self.selected_lang(INSTALL), dest=self.vars['dest'].get(), mode=INSTALL,
+                    install_nvidia=install_nvidia)
 
     def update_files_shown(self):
         folder = inspect_folder(self.vars['update_dest'].get())

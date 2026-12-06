@@ -34,7 +34,7 @@
 #include "fsr_rcas_spv.h"
 #include "host.h"
 
-#define SLOTS 8
+#define SLOTS (2 * VK_PRESENT_FENCE_SLOTS)   // independent real and HUD-less views per present fence
 
 static struct {
     int tried, ok;

@@ -1,5 +1,7 @@
 // Vulkan-internal header of the graphics layer. Host code only; the guest never sees it.
 #pragma once
+
+#define VK_PRESENT_FENCE_SLOTS 8
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #pragma clang diagnostic push
