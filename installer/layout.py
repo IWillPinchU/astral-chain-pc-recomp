@@ -11,7 +11,7 @@ Release (docs/installer.md "Release layout"), root = the unpacked folder:
                             patches.c, ov_zstd.c) and astralchain.ico; runtime/deps/ holds
                             include/ + lib/ of Vulkan, SDL3, Opus, libvpx and VMA (build_game.py --deps)
     bin/                    ac_xlate.exe (+ ac_xlate.id), hactool.exe, ninja.exe, SDL3.dll, libopus-0.dll
-    data/shader-answers.bin the shader variants players met (a shader-answers.bin recorded in play, tools/prepare_shaders.py)
+    data/shader-answers.bin portable shader preparation metadata used by tools/prepare_shaders.py
     lang/                   the compiled text catalogs (lang/*.mo) and lang/messages.pot; Cleanup copies the .mo files
                             next to astralchain.exe (installer/steps.py copy_catalogs)
     astralchain.ini.example
@@ -104,7 +104,7 @@ class Layout:
                 self.xlate, *self.dlls,
                 *(f(v) for v in SUPPORTED for f in (self.patches, self.expected))]
         if self.shader_answers:
-            need.append(self.shader_answers)
+            need.extend((self.shader_answers, self.root / 'data' / 'motion-pipelines-v101.bin'))
         if self.sysroot:
             need.append(self.sysroot)
         if not self.dev and not self.lang.is_dir():
@@ -165,7 +165,7 @@ def dev_layout(root):
         ninja=UCRT / ('ninja' + EXE), hactool=root / 'toolchain' / 'hactool' / ('hactool' + EXE),
         xlate=root / 'build' / 'xlate' / ('ac_xlate' + EXE),
         dlls=tuple(sorted((deps / 'bin').glob('*.dll'))),
-        shader_answers=root / 'generated' / 'shader-answers.bin', ini_example=root / 'astralchain.ini.example',
+        shader_answers=root / 'data' / 'shader-answers.bin', ini_example=root / 'astralchain.ini.example',
         lang=root / 'lang', temp=root / 'build' / 'install-temp')
 
 
@@ -185,7 +185,7 @@ def dev_layout_posix(root):
         runtime_lib_v2=root / 'build' / 'install-rtlib' / 'libacrt-v2.a',
         ninja=Path(ninja) if ninja else root / 'toolchain' / 'ninja-missing',
         hactool=root / 'toolchain' / 'hactool' / 'hactool', xlate=root / 'build' / 'xlate' / 'ac_xlate',
-        shader_answers=root / 'generated' / 'shader-answers.bin', ini_example=root / 'astralchain.ini.example',
+        shader_answers=root / 'data' / 'shader-answers.bin', ini_example=root / 'astralchain.ini.example',
         lang=root / 'lang', temp=root / 'build' / 'install-temp')
 
 

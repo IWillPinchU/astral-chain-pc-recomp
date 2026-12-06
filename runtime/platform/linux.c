@@ -926,8 +926,8 @@ int plat_file_write(const char *path, const void *data, size_t n) {
 }
 
 // O_APPEND makes each write land whole at the end of the file, from any thread.
-PlatAppend *plat_append_open(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+PlatAppend *plat_append_open(const char *path, int truncate) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (truncate ? O_TRUNC : 0), 0644);
     return fd < 0 ? NULL : (PlatAppend *)(intptr_t)(fd + 1);
 }
 

@@ -484,14 +484,9 @@ def build_sources(out, profdata):
     # finds the same hashes as the Linux one: every function of the profile in a sampled chunk got its counts, with no
     # hash mismatch, so the one profile serves both releases
     pgo_profiles(out, profdata)
-    # The shader variants players met, recorded in play and generated into generated/shader-answers.bin
-    # (tools/prepare_shaders.py --recordings); tools/prepare_shaders.py reads them during the prepare step.
     (out / 'data').mkdir(exist_ok=True)
-    shader_answers = MAIN_ROOT / 'generated' / 'shader-answers.bin'
-    if not shader_answers.is_file():
-        sys.exit('generated/shader-answers.bin is missing: record a play session and run '
-                 'tools/prepare_shaders.py --recordings')
-    shutil.copy2(shader_answers, out / 'data' / 'shader-answers.bin')
+    for name in ('shader-answers.bin', 'motion-pipelines-v101.bin'):
+        shutil.copy2(ROOT / 'data' / name, out / 'data' / name)
     # The controller button mods' glyph files: only the blocks their authors redrew, which the setup draws into the
     # player's own ui.pkz (tools/make_prompts_folders.py, installer/steps.py build_prompts).
     copy_tree(ROOT / 'controller-ui', out / 'controller-ui', lambda r: False)

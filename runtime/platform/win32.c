@@ -489,11 +489,12 @@ int plat_file_write(const char *path, const void *data, size_t n) {
     return ok;
 }
 
-PlatAppend *plat_append_open(const char *path) {
+PlatAppend *plat_append_open(const char *path, int truncate) {
     wchar_t w[WPATH];
     if (!widen(path, w, WPATH)) return NULL;
-    HANDLE h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE | (truncate ? 0 : FILE_SHARE_WRITE);
+    HANDLE h = CreateFileW(w, truncate ? GENERIC_WRITE : FILE_APPEND_DATA, share, NULL,
+                           truncate ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     return h == INVALID_HANDLE_VALUE ? NULL : (PlatAppend *)h;
 }
 

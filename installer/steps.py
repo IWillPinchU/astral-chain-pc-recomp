@@ -996,12 +996,13 @@ class Prepare(Step):
         tools = [layout.tools / n for n in ('prepare_shaders.py', 'shader_census.py', 'pack_shader_cache.py')]
         # not the compile key: a rebuild for the mods' code cheats keeps the prepared shaders
         return fingerprint('prepare-2', ctx.keys['extract'], runtime_key(ctx), layout.xlate, xlate_id,
-                           layout.shader_answers, *tools)
+                           layout.shader_answers, layout.root / 'data' / 'motion-pipelines-v101.bin', *tools)
 
     def current(self, ctx, record):
         dest = ctx.dest
         xlate = dest / ctx.layout.xlate.name
-        return ((dest / 'shader-prepared.bin').is_file() and (dest / 'shader-cache' / 'shader-cache.pack').is_file()
+        return ((dest / 'pipeline-keys.bin').is_file() and (dest / 'shader-prepared.bin').is_file()
+                and (dest / 'shader-cache' / 'shader-cache.pack').is_file()
                 and xlate.is_file() and file_sha256(xlate) == record.get('xlate_sha256'))
 
     def run(self, ctx):

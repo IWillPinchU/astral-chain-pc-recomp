@@ -51,7 +51,10 @@ typedef struct {                                           // the translator's a
 typedef struct GfxShader GfxShader;                        // SPIR-V words + parsed reflection; owned by the cache
 const GfxShader *gfx_shader_get(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
                                 const uint8_t *c1, const GfxShaderAnswers *a);   // blocks; NULL on failure (counted)
-// As gfx_shader_get with c1 inside the code, but a shader in neither cache is queued to a background translation and
+// Guest draw and dispatch requests. A newly translated variant is appended to logs/newshader.log.
+const GfxShader *gfx_shader_get_guest(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
+                                      const GfxShaderAnswers *a);
+// As gfx_shader_get_guest, but a shader in neither cache is queued to a background translation and
 // NULL returned with *pending = 1 until it is ready. A failed translation stays failed (*pending = 0).
 const GfxShader *gfx_shader_get_async(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
                                       const GfxShaderAnswers *a, int *pending);

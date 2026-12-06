@@ -1,11 +1,9 @@
-"""Prepare the variants the game met and a default variant of every shader for a build, once, before play.
+"""Prepare shader variants from portable metadata and the extracted RomFS before play.
 
-The recorded answers (a shader-answers.bin the runtime writes in play, collected over several sessions and shipped as
-metadata in data/shader-answers.bin) name the shaders and bind states players actually met: a code hash (the runtime's
-sha256 over stage, the NVN control section, the code and c1) and the 152-byte packed answers it was translated for.
-This tool reads the shaders from the extracted RomFS (tools/shader_census.py inventory), keeps the recorded variants
-whose shader is in this game version, adds each shader's default variant (every texture slot a 2D texture, as the
-translator's default bind state), and writes them next to astralchain.exe in the record layouts of runtime/gfx_shader.c:
+data/shader-answers.bin lists recorded shader variants and retained default variants. Each record identifies a shader
+by its code hash (SHA-256 over stage, the NVN control section, code and c1) and includes 152 bytes of bind-state answers.
+This tool reads the shaders from the extracted RomFS (tools/shader_census.py inventory), keeps the listed variants for
+this game version, and adds a default for each unlisted shader. It writes two files next to astralchain.exe:
 
     seed-programs.bin  "ACSPRG": stage, length, c1 length, code hash, control section, code, c1
     seed-answers.bin   "ACSANS": stage, code hash, input id (zero: the runtime computes it), answers, priority
@@ -24,13 +22,14 @@ Game-derived output stays in the build directory (ignored). Needs Python 3.14 (c
     .venv-py314\\Scripts\\python tools\\prepare_shaders.py build\\v101 [--version v101] [--answers <bin>] [--no-run]
                                                      [--romfs DIR]     # instead of build\\extracted\\<version>
 
---recordings turns the runtime's own recording into the shippable metadata (a zero input id and the priority byte the
-prepare reads; the recording is written by play, kept in generated/ and bundled by tools/make_release.py):
+--recordings exports one play recording as portable metadata in generated/ by default. Pass the result to
+--answers to prepare from that recording.
 
     .venv-py314\\Scripts\\python tools\\prepare_shaders.py --recordings C:\\...\\aa\\shader-answers.bin --out generated
 """
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -52,9 +51,7 @@ JOURNAL = 'shader-prepare-journal.bin'                     # vk_pipeline.c skip_
 RETRIES = 3
 DEFAULT_PRIORITY = 2                                       # no warm-row list for this port: every variant is "rest"
 
-BUNDLED = ROOT / 'data' / 'shader-answers.bin'             # release folder layout (tools/make_release.py)
-if not BUNDLED.is_file():
-    BUNDLED = ROOT / 'generated' / 'shader-answers.bin'    # dev: generated from a recording
+BUNDLED = ROOT / 'data' / 'shader-answers.bin'
 
 
 def read_answers(path):
@@ -116,7 +113,7 @@ def main():
     ap.add_argument('build', type=Path, nargs='?', help='build directory holding astralchain.exe (build\\v101)')
     ap.add_argument('--version', default='v101', help='build/extracted/<version>')
     ap.add_argument('--romfs', type=Path, help='RomFS directory (default build/extracted/<version>/romfs)')
-    ap.add_argument('--answers', help='a shader-answers.bin of recorded variants (default data/ or generated/)')
+    ap.add_argument('--answers', help='shader variant metadata (default data/shader-answers.bin)')
     ap.add_argument('--no-run', action='store_true', help='write the seed files only')
     ap.add_argument('--recordings', type=Path, help='turn a play recording into shader-answers.bin in --out and exit')
     ap.add_argument('--out', type=Path, help='with --recordings: output directory (default generated/)')
@@ -176,6 +173,13 @@ def main():
               'again without the variants it was building (astralchain.exe --warm-shaders)', flush=True)
         r = subprocess.run([str(exe), '--warm-shaders'], cwd=str(out))
     print(f'astralchain.exe --prepare-shaders: rc={r.returncode}; total {time.monotonic() - t0:.1f} s')
+    if not r.returncode and a.version == 'v101':
+        # First boot uses these states. Reinstalling keeps recipes learned during play.
+        keys = out / 'pipeline-keys.bin'
+        if not keys.exists():
+            tmp = out / 'pipeline-keys.seed.tmp'
+            shutil.copyfile(ROOT / 'data' / 'motion-pipelines-v101.bin', tmp)
+            os.replace(tmp, keys)
     return r.returncode
 
 

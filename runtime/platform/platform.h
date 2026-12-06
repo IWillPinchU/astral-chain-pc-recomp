@@ -322,7 +322,7 @@ int plat_file_set_readonly(const char *path, int on);     // sets or clears the 
 // A file that only grows and other processes may read meanwhile: each write lands whole at its end, from any thread,
 // and reaches the file even if the process dies right after (no user-space buffer, no flush to the disk).
 typedef struct PlatAppend PlatAppend;
-PlatAppend *plat_append_open(const char *path);           // creates or truncates path; NULL on failure
+PlatAppend *plat_append_open(const char *path, int truncate);   // append, creating the file if missing; NULL on failure
 int plat_append_write(PlatAppend *f, const void *data, size_t n);   // 1 when all n bytes landed
 // Calls cb(name, ctx) for each file in dir whose name ends in ext (".in"); name has no directory part. cb returns 0 to
 // stop. Returns 0 when dir cannot be listed.

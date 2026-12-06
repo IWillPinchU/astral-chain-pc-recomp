@@ -120,7 +120,7 @@ static void log_open(int game) {
             if (plat_file_exists(from)) plat_file_replace(from, to);
         }
         snprintf(g_log_path, sizeof g_log_path, "%s/astralchain.log", dir);
-        g_log_file = plat_append_open(g_log_path);
+        g_log_file = plat_append_open(g_log_path, 1);
     }
     if (!g_log_file) {
         __atomic_store_n(&g_log_state, LOG_OFF, __ATOMIC_RELEASE);

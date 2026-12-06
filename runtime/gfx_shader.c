@@ -1092,16 +1092,7 @@ static void build_key(const uint8_t code_hash[32], const GfxShaderAnswers *a, co
     rt_sha256(buf, (size_t)(p - buf), key);
 }
 
-static size_t build_request(char *o0, const char *hex, const char *stage, const char *code_path, const uint8_t *c1,
-                            uint32_t c1_len, const GfxShaderAnswers *a, const uint8_t *control) {
-    char *o = o0;
-    o += sprintf(o, "{\"job\":{\"key\":\"");
-    json_esc(&o, hex);
-    o += sprintf(o, "\",\"stage\":\"%s\",\"debug\":false,\"code\":\"", stage);
-    json_esc(&o, code_path);
-    o += sprintf(o, "\",\"c1\":\"");
-    for (uint32_t i = 0; i < c1_len; i++) o += sprintf(o, "%02x", c1[i]);
-    o += sprintf(o, "\"");
+static char *append_answer_fields(char *o, const char *stage, const GfxShaderAnswers *a, const uint8_t *control) {
     if (a) {
         const char *sep = "";
         o += sprintf(o, ",\"tex\":{");
@@ -1149,6 +1140,20 @@ static size_t build_request(char *o0, const char *hex, const char *stage, const 
     if (host_sbuf) o += sprintf(o, ",\"sbuf_align\":%u", host_sbuf);
     if (host_sg[si] != 32) o += sprintf(o, ",\"subgroup\":%u", host_sg[si]);
     if (host_gather) o += sprintf(o, ",\"gather_bias\":%u", host_gather);
+    return o;
+}
+
+static size_t build_request(char *o0, const char *hex, const char *stage, const char *code_path, const uint8_t *c1,
+                            uint32_t c1_len, const GfxShaderAnswers *a, const uint8_t *control) {
+    char *o = o0;
+    o += sprintf(o, "{\"job\":{\"key\":\"");
+    json_esc(&o, hex);
+    o += sprintf(o, "\",\"stage\":\"%s\",\"debug\":false,\"code\":\"", stage);
+    json_esc(&o, code_path);
+    o += sprintf(o, "\",\"c1\":\"");
+    for (uint32_t i = 0; i < c1_len; i++) o += sprintf(o, "%02x", c1[i]);
+    o += sprintf(o, "\"");
+    o = append_answer_fields(o, stage, a, control);
     o += sprintf(o, "},\"out\":\"");
     json_esc(&o, cache_dir);
     o += sprintf(o, "\"}");
@@ -1209,6 +1214,7 @@ typedef struct {
     uint8_t key[32];                                       // cache key, or the provisional one with final 0
     uint8_t iid[32];                                       // input id with final 1
     int final;
+    int from_guest;                                        // requested by a draw or dispatch, including its asynchronous worker
 } Req;
 
 static int req_init(Req *r, int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size, const uint8_t *c1,
@@ -1248,13 +1254,23 @@ static const GfxShader *get_one(const Req *r, int stage, const uint8_t *control,
     return translate(r, stage, control, code, a);
 }
 
-const GfxShader *gfx_shader_get(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
-                                const uint8_t *c1, const GfxShaderAnswers *a) {
-    Req r;
+static const GfxShader *get_sync(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
+                                 const uint8_t *c1, const GfxShaderAnswers *a, int from_guest) {
+    Req r = {.from_guest = from_guest};
     if (!req_init(&r, stage, control, code, code_size, c1, a)) return NULL;
     const GfxShader *s = get_one(&r, stage, control, code, a);
     if (s) ans_note(&r, stage, control, code, a, s);
     return s;
+}
+
+const GfxShader *gfx_shader_get(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
+                                const uint8_t *c1, const GfxShaderAnswers *a) {
+    return get_sync(stage, control, code, code_size, c1, a, 0);
+}
+
+const GfxShader *gfx_shader_get_guest(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
+                                      const GfxShaderAnswers *a) {
+    return get_sync(stage, control, code, code_size, NULL, a, 1);
 }
 
 // ---- stored inputs (<cache>/in/<input id>.in, see the top)
@@ -1323,6 +1339,9 @@ static int in_load(const uint8_t iid[32], Inputs *in) {
 
 // ---- translation
 
+static void log_new_shader(const Req *r, const GfxShader *s, const uint8_t *control, const GfxShaderAnswers *answers,
+                           uint64_t translate_us);
+
 static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *control, const uint8_t *code,
                                       const GfxShaderAnswers *a) {
     const uint8_t *key = r->key;
@@ -1347,7 +1366,9 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     char *req = malloc(cap), reply[LINE_MAX_LEN];
     if (!req) return plat_file_delete(code_path), fail("out of memory", hex);
     build_request(req, hex, r->stage_name, code_path, r->c1, r->c1_len, a, control);
+    uint64_t t0 = r->from_guest ? plat_now_ns() : 0;
     int ok = svc_request(req, reply, sizeof reply);
+    uint64_t translate_us = r->from_guest ? (plat_now_ns() - t0) / 1000 : 0;
     free(req);
     plat_file_delete(code_path);
     if (!ok) return fail("translator unavailable", hex);
@@ -1378,6 +1399,7 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     }
     in_store(s->iid, stage, control, code, r, a);
     plat_inc64(&n_xlated);
+    if (r->from_guest) log_new_shader(r, s, control, a, translate_us);
     return mem_insert(s);
 }
 
@@ -1454,7 +1476,7 @@ static void xlate_worker(void *arg) {
 const GfxShader *gfx_shader_get_async(int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size,
                                       const GfxShaderAnswers *a, int *pending) {
     *pending = 0;
-    Req r;
+    Req r = {.from_guest = 1};
     if (!req_init(&r, stage, control, code, code_size, NULL, a)) return NULL;
     const GfxShader *s = get_async_one(r, stage, control, code, a, pending);
     if (s) ans_note(&r, stage, control, code, a, s);
@@ -1753,7 +1775,7 @@ typedef struct { uint8_t *p; size_t n, cap; } Bytes;
 static struct {
     PlatMutex lock;
     volatile int32_t on;
-    char ans_path[PATH_CAP], prg_path[PATH_CAP];
+    char ans_path[PATH_CAP], prg_path[PATH_CAP], prepared_path[PATH_CAP + 32];
     Set64 pairs, progs;                                    // input ids, code hashes seen (in the files or this run)
     Bytes ans, prg;                                        // pending
     uint64_t pairs_new;                                    // added this run
@@ -1865,6 +1887,7 @@ void gfx_shader_record_at(const char *keys_path) {
     int dir = slash ? (int)(slash + 1 - keys_path) : 0;
     snprintf(RC.ans_path, sizeof RC.ans_path, "%.*sshader-answers.bin", dir, keys_path);
     snprintf(RC.prg_path, sizeof RC.prg_path, "%.*sshader-programs.bin", dir, keys_path);
+    snprintf(RC.prepared_path, sizeof RC.prepared_path, "%.*sshader-prepared.bin", dir, keys_path);
     uint8_t *b;
     size_t n;
     if (rec_read(RC.ans_path, "ACSANS", ANS_VERSION, ANS_REC, &b, &n)) {
@@ -2045,6 +2068,97 @@ void gfx_shader_prepare_recorded(int threads, int procs) {
 #define PRP_VERSION 1
 #define PRP_REC 36
 
+// Only reached after the translator returned a valid new guest variant. Keep startup and cache hits free
+// of diagnostic I/O. The manifest contains full input IDs for this installation's seed preparation.
+static int compare_prepared(const void *a, const void *b) {
+    return memcmp((const uint8_t *)a + 4, (const uint8_t *)b + 4, 32);
+}
+
+static const char *prepared_status(const uint8_t iid[32]) {   // log_new_shader's lock held
+    static int checked;
+    static uint8_t *records;
+    static size_t count;
+    if (!__atomic_load_n(&RC.on, __ATOMIC_ACQUIRE)) return "null";
+    if (!checked) {
+        checked = 1;
+        uint64_t size = 0;
+        uint8_t *file = plat_file_read(RC.prepared_path, &size);
+        RecHeader h;
+        if (file && size >= sizeof h) {
+            memcpy(&h, file, sizeof h);
+            if (!memcmp(h.magic, "ACSPRP", 7) && h.version == PRP_VERSION && h.rec_size == PRP_REC &&
+                (size - sizeof h) % PRP_REC == 0) {
+                count = (size_t)((size - sizeof h) / PRP_REC);
+                records = file + sizeof h;   // the immutable index lives for the run
+                qsort(records, count, PRP_REC, compare_prepared);
+            }
+        }
+        if (!records) free(file);
+    }
+    if (!records) return "null";
+    uint8_t key[PRP_REC] = {0};
+    memcpy(key + 4, iid, 32);
+    return bsearch(key, records, count, PRP_REC, compare_prepared) ? "true" : "false";
+}
+
+static int exe_relative(char *out, size_t cap, const char *relative) {
+    char exe[4096];
+    if (!cap) return 0;
+    out[0] = 0;
+    if (!plat_exe_path(exe, sizeof exe)) return 0;
+    const char *sep = plat_last_sep(exe), *f = strrchr(exe, '/');
+    if (f > sep) sep = f;
+    if (!sep) return 0;
+    size_t dir_len = (size_t)(sep + 1 - exe), len = strlen(relative);
+    if (dir_len >= cap || len >= cap - dir_len) return 0;
+    memcpy(out, exe, dir_len);
+    memcpy(out + dir_len, relative, len + 1);
+    return 1;
+}
+
+static void log_new_shader(const Req *r, const GfxShader *s, const uint8_t *control, const GfxShaderAnswers *answers,
+                           uint64_t translate_us) {
+    static PlatMutex lock = PLAT_MUTEX_INIT;
+    static PlatAppend *log;
+    static int warned;
+    plat_mutex_lock(&lock);
+    if (!log) {
+        char dir[4096], path[4096];
+        if (exe_relative(dir, sizeof dir, "logs") && exe_relative(path, sizeof path, "logs/newshader.log")) {
+            plat_file_mkdir_p(dir);
+            log = plat_append_open(path, 0);
+        }
+    }
+    if (log) {
+        char code[65], input[65], key[65], translator[65], line[8192 + 512];
+        key_hex(r->code_hash, code);
+        key_hex(s->iid, input);
+        key_hex(s->key, key);
+        key_hex(xlate_id, translator);
+        struct tm time;
+        plat_local_time(&time);
+        UseMask use = use_of(s);
+        GfxShaderAnswers a;
+        mask_answers(answers, &use, &a);
+        char *end = line + snprintf(line, sizeof line,
+            "{\"time_local\":\"%04d-%02d-%02dT%02d:%02d:%02d\",\"stage\":\"%s\",\"code_hash\":\"%s\","
+            "\"input_id\":\"%s\",\"cache_key\":\"%s\",\"translator_id\":\"%s\",\"prepared\":%s,\"translate_us\":%llu",
+            time.tm_year + 1900, time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec,
+            r->stage_name, code, input, key, translator, prepared_status(s->iid), (unsigned long long)translate_us);
+        end = append_answer_fields(end, r->stage_name, &a, control);
+        memcpy(end, "}\n", 2);
+        if (plat_append_write(log, line, (size_t)(end - line) + 2)) {
+            plat_mutex_unlock(&lock);
+            return;
+        }
+    }
+    if (!warned) {
+        warned = 1;
+        rt_log("gfx_shader: could not append a compiled guest variant to logs/newshader.log");
+    }
+    plat_mutex_unlock(&lock);
+}
+
 int gfx_shader_prepare_seed(const char *dir, int threads, int procs) {
     char ans[PATH_CAP + 32], prg[PATH_CAP + 32], out[PATH_CAP + 32];
     snprintf(ans, sizeof ans, "%s/seed-answers.bin", dir);
@@ -2092,15 +2206,12 @@ int gfx_shader_prepare_seed(const char *dir, int threads, int procs) {
 size_t gfx_shader_warm_list(GfxWarmEnt **out) {
     *out = NULL;
     if (!RC.on) return 0;
-    char prp[PATH_CAP + 32];
-    snprintf(prp, sizeof prp, "%.*sshader-prepared.bin", (int)(strlen(RC.ans_path) - strlen("shader-answers.bin")),
-             RC.ans_path);
     uint8_t *ab = NULL, *pb = NULL;
     size_t an = 0, pn = 0;
     plat_mutex_lock(&rec_io);                      // no append meanwhile
     rec_read(RC.ans_path, "ACSANS", ANS_VERSION, ANS_REC, &ab, &an);
     plat_mutex_unlock(&rec_io);
-    rec_read(prp, "ACSPRP", PRP_VERSION, PRP_REC, &pb, &pn);
+    rec_read(RC.prepared_path, "ACSPRP", PRP_VERSION, PRP_REC, &pb, &pn);
     size_t na = an / ANS_REC, np = pn / PRP_REC, n = 0;
     GfxWarmEnt *e = calloc(na + np + 1, sizeof *e);
     Set64 seen = {0};
