@@ -571,6 +571,58 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     return 0;
 }
 
+// A multi-page texture starts 512 bytes into a page, spans one whole page and ends on a shared page;
+// a sub-page texture fills no whole page. A write inside any fragment supersedes the GPU image, while a
+// neighbor's write on a shared page must still allow the image to be copied back.
+static int check_writeback_fixture(pool_t *pool, uint64_t off, uint32_t w, uint32_t h, size_t expected_size, uint64_t id) {
+    tex_t t = make_tex(pool, off, NVN_FORMAT_RGBA8, w, h, 1, id);
+    GCHECK(t.L.size == expected_size, "write-back edge fixture storage size");
+    const VkTexImage *img = vk_texture_get(&t);
+    GCHECK(img && img->mirrored, "write-back edge fixture image");
+    // The renderer takes ownership before recording the clear. Without this, the first
+    // simulated GPU write can legally upload the fixture's CPU initialization over it.
+    vk_texture_gpu_written(&t);
+    vk_upload_flush(1);
+    VkClearColorValue white = {.float32 = {1, 1, 1, 1}};
+    VkImageSubresourceRange sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkCommandBuffer cb = vk_upload_begin();
+    vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &sub);
+    vk_upload_end();
+    vk_upload_flush(1);
+
+    NVNcopyRegion one = {.width = 1, .height = 1, .depth = 1};
+    uint8_t pixel[4] = {0};
+    GCHECK(vk_texture_read_image(&t, NULL, &one, pixel, 0, 0) && pixel[0] == 255,
+           "write-back edge fixture clear did not reach the image");
+    uint8_t *store = t.mem;
+    for (int side = 0; side < 2; side++) {
+        size_t edge = side ? t.L.size - 1 : 0;
+        uint8_t *neighbor = side ? store + t.L.size : store - 1;
+        memset(store, 0, t.L.size);
+        vk_texture_gpu_written(&t);
+        store[edge] = 0x37;
+        vk_texture_write_back((uintptr_t)store, t.L.size);
+        GCHECK(store[edge] == 0x37, "GPU write-back overwrote guest byte at %s texture edge (size %llu)",
+               side ? "last" : "first", (unsigned long long)t.L.size);
+
+        vk_texture_gpu_written(&t);
+        *neighbor ^= 0x5a;
+        uint8_t neighbor_byte = *neighbor;
+        vk_texture_write_back((uintptr_t)store, t.L.size);
+        GCHECK(store[edge] == 0xff && *neighbor == neighbor_byte, "neighbor write blocked GPU write-back at %s edge (size %llu)",
+               side ? "last" : "first", (unsigned long long)t.L.size);
+    }
+    vk_texture_release(&t);
+    g_gpu_checks += 7;
+    return 0;
+}
+
+static int test_texture_writeback_edges(pool_t *pool) {
+    if (check_writeback_fixture(pool, 0x90200, 64, 32, 8192, 11)) return 1;
+    if (check_writeback_fixture(pool, 0x94200, 16, 8, 512, 12)) return 1;
+    return 0;
+}
+
 static int test_gpu(void) {
     uint64_t heap = 0;
     GCHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
@@ -583,7 +635,7 @@ static int test_gpu(void) {
                    .size = 0x80000, .span = 0x80000};
     if (test_import(&pool) || test_readfile(pool.mem + 0x38000) || test_virtual(&phys, &virt)) return 1;
     GCHECK(vk_pool_init(&tpool), "vk_pool_init of the texture pool");
-    if (test_textures(&tpool, &phys)) return 1;
+    if (test_textures(&tpool, &phys) || test_texture_writeback_edges(&tpool)) return 1;
     VkMemStats st;
     vk_mem_stats(&st);
     GCHECK(st.imported_pools == 2 && st.physical_pools == 1 && st.virtual_pools == 1 && !st.import_failures,
@@ -597,6 +649,7 @@ static int test_gpu(void) {
 }
 
 int probe_vkmem(void) {
+    plat_setenv("AC_WB_EXACT", "1");
     if (test_deswizzle() || test_box() || test_astc() || test_formats()) return 1;
     printf("probe-vkmem: cpu part passed (%u deswizzle cases, %u astc blocks, formats: %u mapped, %u supported by the GPU, "
            "%u unsupported by the GPU, %u unmapped, %u with a fallback)\n",
