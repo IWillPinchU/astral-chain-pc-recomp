@@ -1337,10 +1337,35 @@ int plat_is_wine(void) {
     return nt && GetProcAddress(nt, "wine_get_version") != NULL;
 }
 
+static int redirect_console_stream(FILE *stream, int *was_console) {
+    int fd = _fileno(stream);
+    intptr_t osf = fd >= 0 ? _get_osfhandle(fd) : -1;
+    DWORD mode;
+    *was_console = osf != -1 && GetConsoleMode((HANDLE)osf, &mode) != 0;
+    if (!*was_console) return 1;
+    fflush(stream);
+    FILE *discard = fopen("NUL", "w");
+    if (!discard) return 0;
+    int result = _dup2(_fileno(discard), fd);
+    fclose(discard);
+    return result == 0;
+}
+
 int plat_console_close(void) {
     DWORD ids[2];
     if (!GetConsoleWindow() || GetConsoleProcessList(ids, 2) != 1) return 0;
-    return FreeConsole() != 0;
+    // The CRT retains its console handles after FreeConsole. A later CreateFile can
+    // reuse those handle values for the player log, causing stdout/stderr writes to land there too.
+    int out_con = 0, err_con = 0;
+    if (!redirect_console_stream(stderr, &err_con)) return 0;
+    if (!redirect_console_stream(stdout, &out_con)) {
+        if (err_con) freopen("CONOUT$", "w", stderr);
+        return 0;
+    }
+    if (FreeConsole()) return 1;
+    if (err_con) freopen("CONOUT$", "w", stderr);
+    if (out_con) freopen("CONOUT$", "w", stdout);
+    return 0;
 }
 
 int plat_stderr_path(char *out, size_t cap) {
