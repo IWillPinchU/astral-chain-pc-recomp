@@ -89,7 +89,7 @@ static void top_up(const VkCtx *c, uint32_t type) {
     drop_anchor(c, type);
     H.anchor[type] = a;
     static volatile int32_t logged;
-    if (plat_inc32(&logged) <= 32)
+    if ((rt_trace & RT_TRACE_PERF) && plat_inc32(&logged) <= 32)
         rt_log("vk: headroom: %.0f MiB block of memory type %u allocated ahead (%lld so far; %lld allocations of 32 MiB "
                "or more on other threads)", (double)block / 1048576.0, type, (long long)H.made, (long long)H.other);
 }

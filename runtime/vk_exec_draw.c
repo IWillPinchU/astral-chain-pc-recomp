@@ -3114,16 +3114,18 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
 
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, const VkExecTarget *z, uint32_t w, uint32_t h) {
     static uint64_t frames;
-    if (++frames % 600 == 0)
-        rt_log("vk_exec: per-object motion: %.2f ms a frame listing, %.2f ms recording; %llu draws considered, %llu "
-               "still, %llu drawn again, %llu without last frame's object, %llu waiting for a shader or pipeline; %llu "
-               "frames ran, %llu lists dropped (variant without its output or the camera %llu, with storage %llu, no "
-               "fragment shader %llu; another camera %llu)",
-               MO.ns_list / 1e6 / 600, MO.ns_emit / 1e6 / 600, (unsigned long long)MO.cand, (unsigned long long)MO.still,
-               (unsigned long long)MO.draws, (unsigned long long)MO.nodata, (unsigned long long)MO.building,
-               (unsigned long long)MO.ran, (unsigned long long)MO.dropped, (unsigned long long)MO.no_out,
-               (unsigned long long)MO.storage, (unsigned long long)MO.no_fs, (unsigned long long)MO.other_cam),
+    if (++frames % 600 == 0) {
+        if (rt_trace & RT_TRACE_PERF)
+            rt_log("vk_exec: per-object motion: %.2f ms a frame listing, %.2f ms recording; %llu draws considered, %llu "
+                   "still, %llu drawn again, %llu without last frame's object, %llu waiting for a shader or pipeline; %llu "
+                   "frames ran, %llu lists dropped (variant without its output or the camera %llu, with storage %llu, no "
+                   "fragment shader %llu; another camera %llu)",
+                   MO.ns_list / 1e6 / 600, MO.ns_emit / 1e6 / 600, (unsigned long long)MO.cand, (unsigned long long)MO.still,
+                   (unsigned long long)MO.draws, (unsigned long long)MO.nodata, (unsigned long long)MO.building,
+                   (unsigned long long)MO.ran, (unsigned long long)MO.dropped, (unsigned long long)MO.no_out,
+                   (unsigned long long)MO.storage, (unsigned long long)MO.no_fs, (unsigned long long)MO.other_cam);
         MO.ns_list = MO.ns_emit = 0;
+    }
     if (!MQ.n) return 0;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (MQ.frame != frame || MQ.fence != ex->fence || MQ.depth != z->image) {

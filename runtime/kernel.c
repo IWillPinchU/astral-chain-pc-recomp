@@ -722,7 +722,7 @@ static int ap_try(RtThread *o, const RtThread *w) {
         g_ap_sent++;
         r = AP_SENT;
     }
-    if (r == AP_SENT && w && g_ap_log < AP_LOG_N) {
+    if (r == AP_SENT && w && g_ap_log < AP_LOG_N && ((rt_trace & RT_TRACE_SCHED) || kern_core_diag_on())) {
         g_ap_log++;
         rt_log("kernel: interrupt %#x p%d at exe+%#llx rsp %#llx for %#x p%d", o->handle, o->prio,
                (unsigned long long)(o->ap_rip - plat_exe_base()), (unsigned long long)rsp, w->handle, w->prio);
@@ -866,7 +866,7 @@ static void dg_sample(RtThread *t) {
 
 // perf_present, every present: a line for a present over 25 ms, the 60-present summary.
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
-    if (g_ap > 0 && frame && frame % 600 == 0) {   // AC_ASYNC_PREEMPT counters since the start
+    if (g_ap > 0 && frame && frame % 600 == 0 && ((rt_trace & RT_TRACE_SCHED) || g_diag > 0)) {   // AC_ASYNC_PREEMPT counters since the start
         lock();
         uint64_t v[8] = {g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok, g_sync36};
         unlock();

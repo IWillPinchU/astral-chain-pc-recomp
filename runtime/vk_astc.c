@@ -720,8 +720,9 @@ static int record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, const
         plat_mutex_unlock(&t_lock);
     }
     if ((n_dispatch + (uint64_t)n) / 1024 != n_dispatch / 1024 || !n_dispatch) {
-        rt_log("vk: ASTC: %llu regions, %.1f M texels decoded on the GPU so far",
-               (unsigned long long)(n_dispatch + (uint64_t)n), (double)n_texels / 1e6);
+        if (rt_trace & RT_TRACE_PERF)
+            rt_log("vk: ASTC: %llu regions, %.1f M texels decoded on the GPU so far",
+                   (unsigned long long)(n_dispatch + (uint64_t)n), (double)n_texels / 1e6);
         vk_astc_time_summary();
     }
     n_dispatch += (uint64_t)n;

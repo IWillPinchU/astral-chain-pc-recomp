@@ -414,7 +414,9 @@ static void replay_drain(int why) {
 }
 
 // What made the game wait for the replay: since the last line (every 1800 game frames), or over the run (at exit).
+static int replay_check(void);
 static void replay_log(uint64_t frame, int total) {
+    if (!(rt_trace & RT_TRACE_PERF) && !replay_check()) return;
     char buf[1024];
     int k = 0;
     plat_mutex_lock(&rl);

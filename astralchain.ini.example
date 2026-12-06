@@ -505,8 +505,9 @@
 # hide (the default) closes it at start, show keeps it with the log in it. The log is in logs/astralchain.log next to
 # astralchain.exe either way. Read at start.
 # console = hide
-# Extra lines in the log, comma separated: svc, host, ipc, fs, gfx, perf, sched, audio, present or all. The menu's
-# Performance log sets perf (frame timings). Default: none.
+# Detailed tracing is off by default. Use perf for frame times, memory and upscaler statistics, or present for
+# frame-generation presentation samples. Multiple categories can be comma-separated. Other categories include
+# svc, host, ipc, fs, gfx, sched, audio, dirty and latency. The menu's Performance log enables perf.
 # trace = perf
 # Flight recorder: keeps the last frames and saves them to a flight folder next to the folder of astralchain.exe when a frame
 # takes longer than flight_spike_ms (0 to 60000).

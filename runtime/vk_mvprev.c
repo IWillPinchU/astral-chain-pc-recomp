@@ -17,7 +17,7 @@
 // rotate with the temporal AA evaluations (vk_mvprev_swap), so a frame's copies stay untouched while the GPU may still
 // read them. A frame without the AA point forgets its own copies, so the next frame is matched against the last frame
 // the AA ran on, as the camera's vectors and the AA's history are; a new history forgets both (vk_mvprev_forget).
-// Summary every SUMMARY frames:
+// Performance trace summary every SUMMARY frames:
 //   mv_prev: <n> objects a frame, matched a %, new b %, of them still c %; <k> KiB copied a frame (<m> blocks)
 #include <math.h>
 #include <stdint.h>
@@ -220,10 +220,13 @@ void vk_mvprev_swap(void) {
     M.slot = (M.f[1]->slot + 1) % SLOTS;
     frame_reset(M.f[0], M.slot);
     if (++M.frames % SUMMARY) return;
-    double fr = SUMMARY, ob = M.objs ? (double)M.objs : 1;
-    rt_log("mv_prev: %.0f objects a frame, matched %.1f %%, new %.1f %%, still %.1f %%; %.0f KiB copied a frame (%.0f "
-           "blocks)%s", M.objs / fr, 100 * M.matched / ob, 100 * (M.objs - M.matched) / ob, 100 * M.still / ob,
-           M.bytes / fr / 1024, M.nblocks / fr, M.full ? "; history full in some frames" : "");
+    double fr = SUMMARY;
+    if ((rt_trace & RT_TRACE_PERF) || M.timed || M.full) {
+        double ob = M.objs ? (double)M.objs : 1;
+        rt_log("mv_prev: %.0f objects a frame, matched %.1f %%, new %.1f %%, still %.1f %%; %.0f KiB copied a frame (%.0f "
+               "blocks)%s", M.objs / fr, 100 * M.matched / ob, 100 * (M.objs - M.matched) / ob, 100 * M.still / ob,
+               M.bytes / fr / 1024, M.nblocks / fr, M.full ? "; history full in some frames" : "");
+    }
     if (M.timed) rt_log("mv_prev: %.3f ms a frame copying blocks, %.3f ms matching and comparing", M.ns[0] / 1e6 / fr,
                         M.ns[1] / 1e6 / fr);
     M.objs = M.matched = M.still = M.bytes = M.nblocks = M.full = 0, M.ns[0] = M.ns[1] = 0;

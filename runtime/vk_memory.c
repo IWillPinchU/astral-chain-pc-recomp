@@ -520,10 +520,10 @@ static void flag_names(uint32_t f, char *buf, size_t n) {
 }
 
 // One line per (kind, flags) group of the live pools, then the bytes the replay bound or copied per frame by pool
-// class since the previous census (the first one: since frame 1200). Logged at frame 1800 (in the world from the
-// run-game saves), at frame 600, and with AC_TRACE=perf every 1800 frames.
+// class since the previous census. AC_TRACE=perf logs an early sample at frame 600, then every 1800 frames.
 static void dirty_frame(uint64_t frame);
 
+static int mirror_verify;
 static void mirror_log(uint64_t frame);
 static void shadow_log(uint64_t frame);
 static int dead_pending(void);
@@ -533,9 +533,13 @@ static void vma_detail_log(void);
 
 void vk_mem_census(uint64_t frame) {
     static uint64_t window_start;
-    if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_DIRTY) && !vk_mirror_on) dirty_frame(frame);
-    if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
+    if (!(rt_trace & RT_TRACE_PERF)) {
+        if (mirror_verify && (frame == 600 || frame == 1800)) mirror_log(frame);
+        return;
+    }
+    if (frame % 600 == 0) vram_log(frame);
+    if (frame % 60 == 0)
         mirror_log(frame), shadow_log(frame);   // mirror_log also logs the write-watch line
     if (frame == 1200) {   // loading is over: the first window starts here
         for (int c = 0; c < VK_MCLS_N; c++)
@@ -544,7 +548,7 @@ void vk_mem_census(uint64_t frame) {
         return;
     }
     // Frame 600 as well: runs on slow machines end before 1800.
-    if (frame != 600 && (frame % 1800 || !(frame == 1800 || (rt_trace & RT_TRACE_PERF)))) return;
+    if (frame != 600 && frame % 1800) return;
     typedef struct { int kind; uint32_t flags; uint64_t n, bytes; } Group;
     Group g[64];
     int ng = 0;
@@ -1568,7 +1572,6 @@ static void dirty_frame(uint64_t frame) {
 enum { MR_BUDGET, MR_UNTRACKED, MR_OVERLAP, MR_ALLOC, MR_N };
 
 int vk_mirror_on;
-static int mirror_verify;
 static int mirror_gap = 2;             // pre-snap: hot pools at most this many 2 MiB regions apart share one query
 static int mirror_chunks = 1;          // AC_MIRROR_CHUNKS: 0 keeps every chunk of a mirror in it from its first use
 static int mirror_lazy = 1;            // AC_MIRROR_LAZY: 0 copies every GPU write back at the end of its submission
@@ -2532,7 +2535,7 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
     return rec;
 }
 
-// One summary line: with AC_TRACE=perf every 60 frames, else at frames 600 and 1800.
+// AC_TRACE=perf reports every 60 frames. Explicit mirror verification also reports at frames 600 and 1800.
 static void mirror_log(uint64_t frame) {
     static uint64_t last, ww_last;
     plat_mutex_lock(&gen_lock);

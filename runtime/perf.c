@@ -23,8 +23,8 @@ __attribute__((weak)) int prof_sampler_start(void) {
 __attribute__((weak)) void prof_sampler_write(void) {}
 __attribute__((weak)) void prof_sampler_frame(uint64_t frame, uint64_t now, uint64_t d) { (void)frame, (void)now, (void)d; }
 
-// AC_TRACE=perf, AC_FLIGHT=1 or the full performance overlay: event counts are taken. Wait times are always taken
-// (frame-time summary). perf_base: the part fixed at start.
+// AC_TRACE=perf, AC_FLIGHT=1 or the full performance overlay collects event counts and wait times.
+// perf_base is the part fixed at startup.
 static int perf_on, perf_base;
 static int overlay;   // performance overlay mode (perf_set_overlay): 0 off, 1 fps, 2 full
 
@@ -80,7 +80,7 @@ void perf_replay_thread(void) { prof_replay_tid = plat_thread_id(); }
 void perf_main_thread(void) { prof_main_tid = plat_thread_id(); }
 
 void perf_end(int kind, uint64_t t0) {
-    if (!t0) return;
+    if (!t0 || !__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) return;
     uint32_t tid = plat_thread_id();
     if (tid != prof_render_tid && tid != prof_replay_tid) return;
     uint64_t d = kern_now_ns() - t0;
@@ -123,11 +123,13 @@ static void perf_cpu_sample(int who) {
 }
 
 void perf_replay(uint64_t t0) {
-    if (!t0) return;
+    if (!t0 || !__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) return;
     int64_t d = (int64_t)(kern_now_ns() - t0);
     plat_add64(&frame_replay_ns, d);
-    if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&replay_ns, d);
-    if (rt_trace & RT_TRACE_PERF) perf_cpu_sample(1);
+    if (rt_trace & RT_TRACE_PERF) {
+        plat_add64(&replay_ns, d);
+        perf_cpu_sample(1);
+    }
 }
 
 static volatile int64_t counts[PERF_CNT_N];   // running totals: the perf log and the flight recorder take differences
@@ -136,11 +138,10 @@ void perf_count(int kind) {
     if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_inc64(&counts[kind]);
 }
 
-// ---- Frame-time summary, always on: every 60 s of play and at exit one line of frame count, mean fps, 1% low and the
+// ---- AC_TRACE=perf frame-time summary: every 60 s of play and at exit one line of frame count, mean fps, 1% low and the
 // frames over 25/50/100 ms, then the worst frames of the period with the render thread's waits in them. Per frame: a
 // histogram increment, the compare against the worst list, a memset of the wait array. No allocation.
-// With AC_TRACE=perf (the menu's Performance log, what a performance report is asked to switch on) one line between
-// the two splits the period's average frame: the time the game's frame thread was busy (the frame minus its pacing
+// The second line splits the period's average frame: the time the game's frame thread was busy (the frame minus its pacing
 // sleep), the waits inside it, the replay thread's time, the GPU's busy time and the fence waits of other threads, and
 // names what held the frame rate: the frame limiter (pacing at least 15% of the period), the GPU (busy for 80% of the
 // frame or more) or the CPU. It is the 60-frame perf lines' verdict over the whole period, in one line to quote.
@@ -199,6 +200,11 @@ static void ft_report(uint64_t now, const char *tag) {
 __attribute__((weak)) void gfx_exit_log(void) {}
 
 void perf_summary_flush(void) {   // at exit (prof_write)
+    if (!(rt_trace & RT_TRACE_PERF)) {
+        static volatile int32_t logged;
+        if (!plat_xchg32(&logged, 1)) gfx_exit_log();
+        return;
+    }
     if (summary_t0) {
         ft_report(kern_now_ns(), "exit");
         gfx_exit_log();
@@ -206,20 +212,16 @@ void perf_summary_flush(void) {   // at exit (prof_write)
     summary_t0 = 0;
 }
 
-// Returns the replay time since the previous present.
-static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
-    int64_t rep = plat_xchg64(&frame_replay_ns, 0);
+static void ft_frame(uint64_t frame, uint64_t now, uint64_t d, uint64_t rep) {
     if (!summary_t0) {   // the first present starts the period; there is no interval yet
         summary_t0 = now;
         ft.t0 = now;
-        return (uint64_t)rep;
+        return;
     }
     ft.frames++;
     ft.sum += d;
-    if (rt_trace & RT_TRACE_PERF) {
-        for (int i = 0; i < PERF_N; i++) ft.wait[i] += __atomic_load_n(&frame_ns[i], __ATOMIC_RELAXED);
-        ft.replay += (uint64_t)rep;
-    }
+    for (int i = 0; i < PERF_N; i++) ft.wait[i] += __atomic_load_n(&frame_ns[i], __ATOMIC_RELAXED);
+    ft.replay += rep;
     uint64_t b = d / 250000ull;
     ft.hist[b < FT_BINS ? b : FT_BINS - 1]++;
     if (d > 25000000ull) ft.over25++;
@@ -231,13 +233,12 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
         ft.worst[i].frame = frame;
         ft.worst[i].ns = d;
         memcpy(ft.worst[i].wait, frame_ns, sizeof frame_ns);
-        ft.worst[i].replay = (uint64_t)rep;
+        ft.worst[i].replay = rep;
     }
     if (now - summary_t0 >= FT_PERIOD_NS) {
         ft_report(now, "60 s");
         summary_t0 = now;
     }
-    return (uint64_t)rep;
 }
 
 // The second line of the 60-frame window: GPU busy time (timestamps), the time threads waited for GPU fences, VRAM and
@@ -327,8 +328,7 @@ void perf_present(uint64_t frame) {
     uint64_t d = last ? now - last - (paused - last_paused) : 0;   // a pause is no slow frame, nor a flight spike
     last_paused = paused;
     prof_sampler_frame(frame, now, last ? d : 0);
-    uint64_t rep = ft_frame(frame, now, d);   // d is 0 on the first present: it only starts the period
-    ab_b += rt_ab();
+    uint64_t rep = __atomic_load_n(&perf_on, __ATOMIC_RELAXED) ? (uint64_t)plat_xchg64(&frame_replay_ns, 0) : 0;
     cpu_placement();
     libc_ab_frame();
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
@@ -344,6 +344,8 @@ void perf_present(uint64_t frame) {
         last = now;
         return;
     }
+    ft_frame(frame, now, d, rep);   // d is 0 on the first present: it only starts the period
+    ab_b += rt_ab();
     static uint64_t slow_ns;   // AC_PERF_SLOW_MS (default 50): frames at least this long get a line of their own
     if (!slow_ns) {
         const char *e = cfg_get("AC_PERF_SLOW_MS");

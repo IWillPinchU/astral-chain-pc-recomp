@@ -852,7 +852,7 @@ static int mv_pass(VkExec *ex, const struct Size *e, VkImageView zv, float jx, f
         double zoom = focal > 0 && D.focal_prev > 0 ? fabs(log2(focal / D.focal_prev)) : 0;
         double score = deg / CUT_DEG + sqrt(dist2) / CUT_DIST + zoom / CUT_ZOOM;
         cut = score > 1.0;
-        if (cut && ++D.cuts <= 40)
+        if (cut && ++D.cuts <= 40 && (rt_trace & RT_TRACE_PERF))
             rt_log("dlaa: camera cut at frame %llu (turned %.1f degrees, moved %.2f, zoomed %.2f stops; score %.2f): new "
                    "history", (unsigned long long)D.evals, deg, sqrt(dist2), zoom, score);
     }
@@ -1426,7 +1426,7 @@ static int resolve(VkExec *ex, const VkExecTarget *src) {
     D.jdepth = z->image;
     D.resolved = 1;
     next_jitter(w, ow);
-    if (++D.evals == 1 || D.evals % 600 == 0)
+    if (++D.evals == 1 || ((rt_trace & RT_TRACE_PERF) && D.evals % 600 == 0))
         rt_log("dlaa: %s, %llu frames resolved (scene %ux%u, output %ux%u; %llu frames without the AA point, %llu with "
                "camera motion, %llu without a camera, %llu camera cuts, %llu jitter holds; resets: %llu size, %llu "
                "camera, %llu target, %llu gap)",

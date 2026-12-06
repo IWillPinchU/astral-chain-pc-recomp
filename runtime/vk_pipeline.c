@@ -3588,7 +3588,7 @@ void vk_pipeline_cache_hold(int on) {
 
 void vk_pipeline_save(void) {
     if (P.ready) keys_flush();
-    if (P.ready && P.gpl) {
+    if (P.ready && P.gpl && (rt_trace & RT_TRACE_PERF)) {
         rt_log("vk_pipeline: gpl: %llu fast links (%llu by workers; avg %.2f ms, max %.2f ms, %llu failed), %llu draws "
                "lookups found shader libraries missing (left to a worker), %llu optimised pipelines swapped in (%llu queued "
                "low after their fast link), %llu drawing-thread links over 5 ms; %llu waiting draws built their libraries "
