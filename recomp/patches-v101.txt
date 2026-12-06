@@ -470,6 +470,12 @@ site fps60 main 91dee8 71000610 @fnz:rt_fps_duration_w16  # +0x30 duration
 # sibling paths of two input counters above, from AstralChain-Dynamic-FPS v1.1.1
 site fps60 main 0d5dd4 71000508 @fnz:rt_fps_hs_w8   # +0x2024, sibling of 0d5e28
 site fps60 main 2876d4 71000508 @fnz:rt_fps_hs_w8   # +0x14d4, sibling of 28759c
+# arrow legion aiming mode (main+0x285964, in Pl0000::UpdateInput main+0x282870): while ZR is held, Arrow Legion
+# (type 7) re-arms the 10-tick attack buffer (+0x1450 = 10, attack 0x3c = S2060) every frame, including during M0/M1/M3
+# of the shot that ZR press just started. Above ~50 fps the two unscaled transition frames in M0 -> M1 -> M2 shorten
+# enough that M2's cancel window opens before the spurious buffer expires, firing a second arrow after a short ZR tap.
+# Suppress the held-ZR match while S2060 (0x3c/0x44) is already running on that same ZR hold (+0x12A0 != 0).
+site fps60 main 285964 71001c1f @fnz:rt_fps_arrow_hold_cmp   # cmp w0,#7 -> Z=0 while current shot's ZR hold is active
 
 # Full-screen movies (runtime/frame_rate.c rt_movie_*): the game's Bink player (open main+0x9BEFD0) tells the runtime
 # which open handles are full-screen movies (1280x720 or more) and when one last waited for its next frame, so a

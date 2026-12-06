@@ -63,6 +63,7 @@ uint64_t rt_fps_hs_w10(Cpu *c);     // subs w10,w10,#1 scaled; returns packed NZ
 uint64_t rt_fps_hs_w10w9(Cpu *c);   // subs w9,w10,#1 scaled (r5 second-tap); returns NZCV, updates x9
 uint64_t rt_fps_hs_w8w9(Cpu *c);    // subs w9,w8,#1 scaled; returns NZCV, updates x9
 void rt_fps_sector_str(Cpu *c);     // stick gesture sector stamp, only on frames with a whole tick
+uint64_t rt_fps_arrow_hold_cmp(Cpu *c); // arrow legion aiming: cmp w0,#7 -> Z=0 while the current shot's ZR hold is still active
 void rt_fps_neg_step_s1(Cpu *c);    // s1 = -step (a float frame countdown's -1.0)
 void rt_fps_rate_s0(Cpu *c);        // s0 = s0 * step (a rate added once a call)
 void rt_fps_rate_s1(Cpu *c);        // s1 = s1 * step (a rate added once a call)
