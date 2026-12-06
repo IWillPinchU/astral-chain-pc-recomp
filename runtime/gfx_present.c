@@ -89,8 +89,6 @@ void gfx_window_f12(void) {
 // done. After gfx_window_request_restart the executable then starts again with the same command line and environment
 // (plat_restart), and the new process waits until this one is gone (main.c) before it moves the log and opens the
 // RomFS and the saves.
-static void release_swapchain_on_close(void);
-
 void gfx_window_closing(void) { plat_xchg32(&g_closing, 1); }
 
 void gfx_window_closed(void) {
@@ -98,7 +96,8 @@ void gfx_window_closed(void) {
     int restart = plat_cas32(&g_restart, 0, 0) != 0;
     rt_log("gfx: window closed%s; %s", kern_paused() ? " while the game was paused" : "",
            restart ? "restarting" : "exiting");
-    release_swapchain_on_close();
+    // A failed asynchronous present can leave vkDeviceWaitIdle blocked during process exit.
+    // Let process teardown reclaim the swapchain after the save and cache writes below.
     fs_save_flush();
     vk_pipeline_save();
     prof_write();   // plat_exit runs no atexit handlers
@@ -972,19 +971,6 @@ static void destroy_swapchain_locked(VkCtx *c) {
     g_sc = VK_NULL_HANDLE;
     g_surface = VK_NULL_HANDLE;
     g_sc_n = 0;
-}
-
-static void release_swapchain_on_close(void) {
-    VkCtx *c = vk_ctx();
-    plat_rmutex_lock(&g_pl);
-    if (c && g_started && (g_sc || g_surface)) {
-        vk_queue_lock();
-        prepare_swapchain_release(c);
-        vk_queue_unlock();
-        g_flip_on = 0;
-        destroy_swapchain_locked(c);
-    }
-    plat_rmutex_unlock(&g_pl);
 }
 
 // Called by vk_shutdown before the device goes away; the window and its thread stay.
