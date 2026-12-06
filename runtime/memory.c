@@ -101,8 +101,10 @@ static void thaw_locked(uint64_t r, int why) {
 // frz_lock held exclusively.
 static void thaw_range_locked(uint64_t a, uint64_t n, int why) {
     if (!n || a >= RT_ADDRESS_LIMIT) return;
-    uint64_t r0 = a >> FRZ_SHIFT, r1 = (a + n - 1 < RT_ADDRESS_LIMIT ? a + n - 1 : RT_ADDRESS_LIMIT - 1) >> FRZ_SHIFT;
-    for (uint64_t r = r0; r <= r1; r++) thaw_locked(r, why);
+    uint64_t end = n > RT_ADDRESS_LIMIT - a ? RT_ADDRESS_LIMIT : a + n;
+    uint64_t first = a >> FRZ_SHIFT, past = ((end - 1) >> FRZ_SHIFT) + 1;
+    // A region made writable above the next one bounds Windows' VirtualQuery of its read-only run.
+    while (past > first) thaw_locked(--past, why);
 }
 
 // ---- held ranges

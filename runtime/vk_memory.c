@@ -706,12 +706,22 @@ static uint64_t ww_query(uint64_t addr, uint64_t size) {
 // other memory is safe to freeze for the same reason pools are: the only kernel writes into guest memory are file
 // reads, which thaw their buffer first (fs_host.c, romfs.c), and every user-mode write faults and thaws.
 #define FREEZE_PER_SUB 32
+#define FREEZE_BUDGET_NS 500000
 static int freeze_idle;                       // 0: off
 static uint32_t ww_ep = 1;                    // gen_lock: the submission being recorded (vk_mem_mirror_begin)
 static uint32_t reg_last[RT_ADDRESS_LIMIT >> REG_SHIFT];    // gen_lock: ww_ep of the region's last stamp
 static uint32_t reg_tried[RT_ADDRESS_LIMIT >> REG_SHIFT];   // gen_lock: ww_ep of its last freeze candidacy
-static uint32_t *fcand;                       // gen_lock: regions to try at the next freeze pass
-static int nfcand, cfcand;
+// Pending idle regions, protected by gen_lock. Take the highest address first: after that region becomes
+// read-only, a Windows VirtualQuery on the next lower region can stop there instead of walking the rest
+// of a large read-write allocation at each region. One bit per region also bounds the deferred work.
+static uint64_t fcand[(RT_ADDRESS_LIMIT >> REG_SHIFT) / 64];
+static int fcand_word = -1;
+
+static void freeze_candidate(uint32_t region) {
+    int word = (int)(region / 64);
+    fcand[word] |= 1ull << (region % 64);
+    if (word > fcand_word) fcand_word = word;
+}
 static uint64_t n_frz_refused;                // gen_lock: candidates mem_freeze refused
 
 static uint32_t *gen_slot(uint64_t page_addr, int create) {
@@ -995,8 +1005,7 @@ static uint64_t snap_regions(uint64_t r0, uint64_t r1, uint32_t epoch) {
             if (tracked && freeze_idle && ww_ep - reg_last[j] >= (uint32_t)freeze_idle &&
                 ww_ep - reg_tried[j] >= (uint32_t)freeze_idle) {
                 reg_tried[j] = ww_ep;
-                if (nfcand == cfcand) grow((void **)&fcand, &cfcand, sizeof *fcand);
-                fcand[nfcand++] = (uint32_t)j;
+                freeze_candidate((uint32_t)j);
             }
         }
         r = k + 1;
@@ -2327,8 +2336,17 @@ static int freeze_armed(uint64_t j) {
 // gen_lock exclusive: freezes up to FREEZE_PER_SUB candidate regions still idle. The query after the
 // protection collects the writes made before it took effect.
 static void freeze_pass(void) {
-    for (int done = 0; nfcand && done < FREEZE_PER_SUB;) {
-        uint64_t j = fcand[--nfcand], a = j << REG_SHIFT;
+    if (fcand_word < 0) return;
+    uint64_t start = qpc();
+    for (int done = 0; fcand_word >= 0 && done < FREEZE_PER_SUB;) {
+        uint64_t bits = fcand[fcand_word];
+        if (!bits) { fcand_word--; continue; }
+        // Freezing is optional. Carry the remaining candidates to the next submission and let ordinary
+        // write-watch handle them meanwhile. Always allow one candidate so a slow OS query makes progress.
+        if (done && qpc() - start >= FREEZE_BUDGET_NS) break;
+        unsigned bit = 63u - (unsigned)__builtin_clzll(bits);
+        uint64_t j = (uint32_t)fcand_word * 64u + bit, a = j << REG_SHIFT;
+        fcand[fcand_word] = bits & ~(1ull << bit);
         if (ww_ep - reg_last[j] < (uint32_t)freeze_idle || mem_frozen(a)) continue;
         if (wb_flight_overlap(a, a + (1ull << REG_SHIFT))) continue;
         done++;
