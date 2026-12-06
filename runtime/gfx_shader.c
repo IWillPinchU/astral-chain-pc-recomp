@@ -90,6 +90,7 @@ struct GfxShader {
     uint32_t in_mask, out_mask;                            // user Locations of Input / Output variables
     GfxShaderIo in[32], out[32];
     uint32_t local[3];
+    int8_t motion_location;                                // validated last-frame position output, -1 when absent
     uint32_t mvprev_banks;                                 // .res.json "mvprev_banks" (translator patch 0012), 0 none
 };
 
@@ -607,7 +608,7 @@ static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid) {
 
 // A shader the runtime made itself (vk_exec_draw.c's motion fragment shader): its key is the sha256 of SPIR-V and
 // reflection, so the pipeline caches tell it apart. (As the TotK Recomp's gfx_shader.c gfx_shader_own.)
-const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json) {
+const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json, const uint8_t iid[32]) {
     if (words < 5 || spirv[0] != 0x07230203 || !spirv_complete(spirv, words) ||
         !reflection_valid(res_json, strlen(res_json)))
         return NULL;
@@ -619,6 +620,7 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
     if (!buf || !s->spirv || !s->reflection) rt_fatal("gfx_shader: out of memory");
     memcpy(buf, spirv, words * 4), memcpy(buf + words * 4, res_json, rn);
     rt_sha256(buf, words * 4 + rn, s->key);
+    memcpy(s->iid, iid, sizeof s->iid);
     free(buf);
     memcpy(s->spirv, spirv, words * 4), memcpy(s->reflection, res_json, rn + 1);
     s->words = words, s->reflection_size = rn;
@@ -806,6 +808,15 @@ static void reflect(GfxShader *s) {
             r->scale_idx = r->count == 1 && idx < 72 ? (int8_t)idx++ : -1;
         }
     reflect_spirv(s);
+    s->motion_location = -1;
+    const char *value = json_key(js, js + s->reflection_size, "mvprev");
+    if (s->stage == GFX_STAGE_VS && value && isdigit((unsigned char)*value)) {
+        char *end;
+        long loc = strtol(value, &end, 10);
+        while (isspace((unsigned char)*end)) end++;
+        if ((*end == ',' || *end == '}') && loc >= 0 && loc < 32 && (s->out_mask & (1u << loc)))
+            s->motion_location = (int8_t)loc;
+    }
 }
 
 // ---- use masks (see the cache key at the top)
@@ -1536,6 +1547,8 @@ const uint8_t *gfx_shader_input_id(const GfxShader *s) { return s->iid; }
 // By input id: memory, then the disk cache under the current translator, then (xlate 1) a translation from the stored
 // inputs. NULL when none has it; a failed translation is counted as a failure.
 const GfxShader *gfx_shader_load_input(const uint8_t iid[32], int xlate) {
+    int loc = vk_motion_fragment_location(iid);
+    if (loc >= 0) return vk_motion_fragment(loc);
     paths();
     if (!cache_dir[0]) return NULL;
     uint8_t key[32];
@@ -1555,6 +1568,8 @@ const GfxShader *gfx_shader_load_input(const uint8_t iid[32], int xlate) {
 // cache has it, that entry is returned with *owned 0 and must not be released. NULL when not cached.
 const GfxShader *gfx_shader_load_private(const uint8_t iid[32], int *owned) {
     *owned = 0;
+    int loc = vk_motion_fragment_location(iid);
+    if (loc >= 0) return vk_motion_fragment(loc);
     paths();
     if (!cache_dir[0]) return NULL;
     uint8_t key[32];
@@ -1699,6 +1714,8 @@ uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]) {
     if (io) memcpy(io, s->in, sizeof s->in);
     return s->in_mask;
 }
+
+int gfx_shader_motion_location(const GfxShader *s) { return s ? s->motion_location : -1; }
 
 uint32_t gfx_shader_mvprev_banks(const GfxShader *s) { return s->mvprev_banks; }
 

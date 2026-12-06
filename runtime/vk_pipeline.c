@@ -2427,6 +2427,52 @@ static void warm_builder(void *arg) {
 
 static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]);
 
+static const uint8_t no_shader_id[32];
+typedef struct { const GfxShader *vs, *fs; } WarmStages;
+
+static const GfxShader *warm_stage(const uint8_t iid[32], const uint8_t (*ids)[32],
+                                   const GfxShader **sh, size_t count) {
+    const uint8_t (*entry)[32] = bsearch(iid, ids, count, sizeof *ids, id_cmp);
+    return entry ? sh[entry - ids] : NULL;
+}
+
+// V3 saved a zero fragment ID for the runtime-generated motion pass. Only recover that pass
+// when the target state agrees and its vertex shader explicitly names the previous-position output.
+static int legacy_motion_record(const KeyRec *r) {
+    return r->has_fs == 1 && !memcmp(r->fs, no_shader_id, 32) &&
+           r->s.color_fmt[0] == NVN_FORMAT_RG16F && r->s.chmask.mask == 3 && !r->s.color.blend_en;
+}
+
+static void migrate_motion_records(KeyRec *r, const WarmStages *stages, size_t n, size_t recovered) {
+    // Freeze our writer during migration. Preserve any complete records appended since keys_open.
+    plat_mutex_lock(&K.io);
+    uint64_t size = 0;
+    uint8_t *file = K.header_ok ? plat_file_read(K.path, &size) : NULL;
+    size_t bytes = n * sizeof *r;
+    KeysHeader header = {{'A', 'C', 'P', 'C', 'A', 'C', 'H', 'E'}, KEYS_VERSION, sizeof *r};
+    int writable = file && size >= sizeof header + bytes && !memcmp(file, &header, sizeof header) &&
+                   !memcmp(file + sizeof header, r, bytes);
+
+    plat_mutex_lock(&P.lock);
+    for (size_t i = 0; i < n; i++) {
+        if (!stages[i].fs || !legacy_motion_record(&r[i])) continue;
+        memcpy(r[i].fs, gfx_shader_input_id(stages[i].fs), 32);
+        seen_add(rec_hash(&r[i]));   // the first live draw must not append the same, repaired record again
+    }
+    // A legacy header or torn append is already queued for a full rewrite by keys_open.
+    if (!K.header_ok && K.pend_n >= n) memcpy(K.pend, r, bytes);
+    plat_mutex_unlock(&P.lock);
+
+    if (writable) {
+        memcpy(file + sizeof header, r, bytes);
+        writable = plat_file_write_atomic(K.path, file, (size_t)size);
+    }
+    free(file);
+    plat_mutex_unlock(&K.io);
+    rt_log("vk_pipeline: restored motion fragment IDs in %zu recorded pipelines%s", recovered,
+           writable ? " and updated pipeline-keys.bin" : " in memory");
+}
+
 void vk_pipeline_prewarm(void) {
     const char *gpu = rt_config()->gpu;
     uint32_t pr_hist[16] = {0}, fs_hist[4] = {0};   // library state of the recorded pipelines (lb_start)
@@ -2442,17 +2488,18 @@ void vk_pipeline_prewarm(void) {
         if (P.ready) lb_start(pr_hist, fs_hist);
         return;
     }
-    const KeyRec *r = (const KeyRec *)K.file;
+    KeyRec *r = (KeyRec *)K.file;
     size_t n = K.file_n, m = 0;
     uint8_t (*ids)[32] = malloc(2 * n * 32);
     const GfxShader **sh = calloc(2 * n, sizeof *sh);
-    if (!ids || !sh) {
-        free(ids), free(sh);
+    WarmStages *stages = calloc(n, sizeof *stages);
+    if (!ids || !sh || !stages) {
+        free(ids), free(sh), free(stages);
         return;
     }
     for (size_t i = 0; i < n; i++) {
         memcpy(ids[m++], r[i].vs, 32);
-        if (r[i].has_fs) memcpy(ids[m++], r[i].fs, 32);
+        if (r[i].has_fs && !legacy_motion_record(&r[i])) memcpy(ids[m++], r[i].fs, 32);
     }
     qsort(ids, m, 32, id_cmp);
     size_t u = 0;
@@ -2462,17 +2509,28 @@ void vk_pipeline_prewarm(void) {
     const char *pe = cfg_get("AC_PREWARM_XLATE");   // no fixed default: half the CPUs, at most 16, when unset
     int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
     gfx_shader_prewarm((const uint8_t(*)[32])ids, u, sh, cpus, procs < 1 ? 1 : procs);
+    size_t recovered = 0;
+    for (size_t i = 0; i < n; i++) {
+        stages[i].vs = warm_stage(r[i].vs, ids, sh, u);
+        if (!r[i].has_fs) continue;
+        if (stages[i].vs && legacy_motion_record(&r[i])) {
+            int loc = gfx_shader_motion_location(stages[i].vs);
+            if (loc >= 0 && (stages[i].fs = vk_motion_fragment(loc))) recovered++;
+        } else {
+            stages[i].fs = warm_stage(r[i].fs, ids, sh, u);
+        }
+    }
+    free(ids), free(sh);
+    if (recovered) migrate_motion_records(r, stages, n, recovered);
     double t1 = now_ms();
 
     if (P.indep) {   // vertex output unions first: workers may take a job before the queue is complete
         uint64_t pair = 0, uni = 0, pairs = 0;
         for (size_t i = 0; i < n; i++) {
-            const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
-            const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
-            if (!v || !f || !sh[v - ids] || !sh[f - ids]) continue;
+            if (!stages[i].vs || !stages[i].fs) continue;
             GfxShaderIo io[32];
-            vs_outs(sh[v - ids], sh[f - ids], io);
-            pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(sh[f - ids], NULL)), pairs++;
+            vs_outs(stages[i].vs, stages[i].fs, io);
+            pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(stages[i].fs, NULL)), pairs++;
         }
         for (uint32_t j = 0; j < VS_OUTS_CAP; j++) uni += VO.vs[j] ? (uint64_t)__builtin_popcount(VO.mask[j]) : 0;
         rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each; %llu pairs read %.2f each",
@@ -2483,9 +2541,7 @@ void vk_pipeline_prewarm(void) {
     K.t0 = t1;
     K.loading = 1;
     for (size_t i = 0; i < n; i++) {
-        const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
-        const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
-        const GfxShader *vs = v ? sh[v - ids] : NULL, *fs = f ? sh[f - ids] : NULL;
+        const GfxShader *vs = stages[i].vs, *fs = stages[i].fs;
         if (!vs || (r[i].has_fs && !fs)) {
             dropped++;
             continue;
@@ -2503,7 +2559,7 @@ void vk_pipeline_prewarm(void) {
     }
     K.loading = 0;
     plat_mutex_unlock(&P.lock);
-    free(ids), free(sh);
+    free(stages);
 
     sp_begin(SP_BOOT_PIPELINES, queued);
     PlatThread *t[64];

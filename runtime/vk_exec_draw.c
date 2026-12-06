@@ -2656,7 +2656,11 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
 #include "vk_mvobj_fs.h"
 static const char MO_FS_RES[] = "{\"key\":\"mvobj\",\"stage\":\"ps\",\"notes\":[],\"cbufs\":[{\"binding\":1,\"slot\":3}],"
                                 "\"sbufs\":[],\"textures\":[],\"images\":[]}";
+// Persist the location and this exact 31-byte tag (including its zero padding). The location is in the
+// first byte so short shader IDs also distinguish the variants.
+static const uint8_t motion_id_tag[31] = "AC/motion-fragment/v1";
 static struct {
+    PlatOnce fs_once[32];
     const GfxShader *fs[32];     // per input Location
     int failed;
     uint64_t cand, still, draws, nodata, building, ran, dropped, no_out, storage, no_fs, other_cam;
@@ -2730,15 +2734,25 @@ static void mo_begin(VkExec *ex, uint64_t frame) {
     memset(MQ.aset, 0, sizeof MQ.aset);
 }
 
-static const GfxShader *mo_fs(int loc) {
+int vk_motion_fragment_location(const uint8_t iid[32]) {
+    return iid[0] < 32 && !memcmp(iid + 1, motion_id_tag, sizeof motion_id_tag) ? iid[0] : -1;
+}
+
+static void mo_make_fs(void *arg) {
+    int loc = *(const int *)arg;
+    uint8_t iid[32] = {(uint8_t)loc};
+    memcpy(iid + 1, motion_id_tag, sizeof motion_id_tag);
+    uint32_t w[sizeof mvobj_fs_spv / 4];
+    memcpy(w, mvobj_fs_spv, sizeof w);
+    w[MVOBJ_FS_LOCATION_WORD] = (uint32_t)loc;
+    MO.fs[loc] = gfx_shader_own(w, sizeof w / 4, MO_FS_RES, iid);
+    if (!MO.fs[loc] && !__atomic_exchange_n(&MO.failed, 1, __ATOMIC_RELAXED))
+        rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
+}
+
+const GfxShader *vk_motion_fragment(int loc) {
     if (loc < 0 || loc >= 32) return NULL;
-    if (!MO.fs[loc]) {
-        uint32_t w[sizeof mvobj_fs_spv / 4];
-        memcpy(w, mvobj_fs_spv, sizeof w);
-        w[MVOBJ_FS_LOCATION_WORD] = (uint32_t)loc;
-        MO.fs[loc] = gfx_shader_own(w, sizeof w / 4, MO_FS_RES);
-        if (!MO.fs[loc]) MO.failed = 1, rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
-    }
+    plat_once(&MO.fs_once[loc], mo_make_fs, &loc);
     return MO.fs[loc];
 }
 
@@ -2932,7 +2946,7 @@ static void mo_emit(VkCommandBuffer cb) {
 
 static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
-    if (MO.failed || !B.st_valid || !vk_dlaa_scene_draw(ex) || !vk_mvprev_on()) return;
+    if (__atomic_load_n(&MO.failed, __ATOMIC_RELAXED) || !B.st_valid || !vk_dlaa_scene_draw(ex) || !vk_mvprev_on()) return;
     uint64_t t0 = kern_now_ns();
     mvobj_draw_(ex, d, ib, ib_off);
     MO.ns_list += kern_now_ns() - t0;
@@ -2960,7 +2974,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
     // the variant: the translation of the same code and answers, kept per shader once found; it names the banks the
     // position depends on (0: none, the shader is skipped from then on)
-    static struct { const GfxShader *of, *vs; uint32_t banks; } vmemo[1024];
+    static struct { const GfxShader *of, *vs; uint32_t banks; int loc; } vmemo[1024];
     uint32_t vi = (uint32_t)((uintptr_t)B.st.vs * 0x9E3779B97F4A7C15ull >> 54);
     if (vmemo[vi].of != B.st.vs) {
         int has, pending = 0;
@@ -2971,10 +2985,12 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
             MO.building++;
             return;
         }
-        GfxShaderIo io[32];
-        uint32_t extra = gfx_shader_outputs(v, io) & ~gfx_shader_outputs(B.st.vs, io);
-        uint32_t banks = extra ? gfx_shader_mvprev_banks(v) & 0x1fff8u : 0;
-        vmemo[vi].of = B.st.vs, vmemo[vi].vs = v, vmemo[vi].banks = banks;
+        uint32_t extra = gfx_shader_outputs(v, NULL) & ~gfx_shader_outputs(B.st.vs, NULL);
+        int loc = gfx_shader_motion_location(v);
+        // Older reflection can omit the location. A live draw also has the original vertex shader for comparison.
+        if (loc < 0 && extra) loc = 31 - __builtin_clz(extra);
+        uint32_t banks = loc >= 0 && (extra & (1u << loc)) ? gfx_shader_mvprev_banks(v) & 0x1fff8u : 0;
+        vmemo[vi].of = B.st.vs, vmemo[vi].vs = v, vmemo[vi].banks = banks, vmemo[vi].loc = loc;
     }
     const GfxShader *vs = vmemo[vi].vs;
     uint32_t banks = vmemo[vi].banks;
@@ -2996,14 +3012,12 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         return;
     }
     if (!(moving & ~(1u << 3))) return (void)MO.still++;   // held still: the camera's motion is right
-    GfxShaderIo io[32];
-    uint32_t extra = gfx_shader_outputs(vs, io) & ~gfx_shader_outputs(B.st.vs, io);
     const GfxShaderRes *r;
     if (gfx_shader_resources(vs, GFX_RES_IMG, &r)) {
         MO.storage++;
         return;
     }
-    const GfxShader *fs = mo_fs(31 - __builtin_clz(extra));
+    const GfxShader *fs = vk_motion_fragment(vmemo[vi].loc);
     if (!fs) {
         MO.no_fs++;
         return;
