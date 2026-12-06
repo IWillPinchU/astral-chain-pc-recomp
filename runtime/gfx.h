@@ -66,7 +66,7 @@ void gfx_shader_counts(uint64_t *keys, uint64_t *translated);   // distinct keys
 void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits);
 const uint8_t *gfx_shader_key(const GfxShader *s);          // the 32-byte cache key (stable while the translator is)
 const uint8_t *gfx_shader_input_id(const GfxShader *s);     // the 32-byte input id (stable across translators)
-// By input id from memory or disk; xlate 1 also translates it from its stored inputs. NULL if absent.
+// By input id from the runtime, memory or disk; xlate 1 also translates it from its stored inputs. NULL if absent.
 const GfxShader *gfx_shader_load_input(const uint8_t iid[32], int xlate);
 // Boot prewarm: out[i] = gfx_shader_load_input(iids[i], 1) on `threads` threads with up to `procs` translators, then
 // every other stored input not cached under this translator is translated. Logs progress and the total.
@@ -113,10 +113,14 @@ int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res)
 uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture/image slots whose type its translation read
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]);    // Input Locations (VS attributes, FS varyings) as a mask
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]);   // Output Locations (VS varyings, FS colour targets)
+int gfx_shader_motion_location(const GfxShader *s);     // last-frame VS position output, -1 when absent
 uint32_t gfx_shader_mvprev_banks(const GfxShader *s);   // a last-frame variant: the banks (bit n: cn) its position reads
 // A shader of the runtime's own (SPIR-V and a .res.json of the translator's form), outside the caches; NULL when
-// malformed. The caller keeps it for the run.
-const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
+// malformed. iid identifies the built-in and its parameters across runs. The caller keeps it for the run.
+const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json, const uint8_t iid[32]);
+// The built-in motion fragment shader for a VS output location. Shared by replay and shader prewarm.
+const GfxShader *vk_motion_fragment(int loc);
+int vk_motion_fragment_location(const uint8_t iid[32]); // -1 for any other input ID
 void gfx_shader_local_size(const GfxShader *s, uint32_t local[3]);     // CS: the LocalSize execution mode; 1, 1, 1 otherwise
 
 // ---- back end (gfx_null.c, vk_*.c). Called by the NVN front end (nvn_api_*.c, nvn_ext.c) on guest threads.
